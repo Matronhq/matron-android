@@ -49,6 +49,7 @@ import chat.matron.android.viewmodels.ApprovalCenter
 import chat.matron.android.viewmodels.AccountLockMonitor
 import chat.matron.android.viewmodels.AccountUnlockModel
 import chat.matron.android.viewmodels.ApprovalKeysScreenModel
+import chat.matron.android.viewmodels.ApprovalKeySetUpPrompt
 import chat.matron.android.platform.ApprovalKeyStore
 import chat.matron.android.platform.KeystoreApprovalKeyProvider
 import chat.matron.android.viewmodels.ChangePasswordViewModel
@@ -829,6 +830,14 @@ class AppDependencies(
     /** Settings ▸ Approval keys. */
     fun makeApprovalKeysScreenModel(session: UserSession): ApprovalKeysScreenModel =
         ApprovalKeysScreenModel(approvalCenter(session))
+
+    /** The For you card that invites setting up an approval key; Not Now is kept per account. */
+    fun makeApprovalKeySetUpPrompt(session: UserSession): ApprovalKeySetUpPrompt = ApprovalKeySetUpPrompt(
+        center = approvalCenter(session),
+        store = preferences,
+        host = ApprovalCenter.journalScope(session.homeserverURL),
+        user = session.userID,
+    )
 
     /** What this device's approval key is called on the account: the model's name. */
     private val approvalKeyName: String

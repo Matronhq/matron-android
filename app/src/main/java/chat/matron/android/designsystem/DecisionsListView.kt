@@ -65,6 +65,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import chat.matron.android.models.ForYouTab
 import chat.matron.android.models.TrackerItem
+import chat.matron.android.viewmodels.ApprovalKeySetUpNotice
+import androidx.compose.ui.platform.testTag
 import java.time.Instant
 
 /// What the user reads on the For you tab (once "Decisions"): the tab label,
@@ -223,6 +225,12 @@ fun DecisionsListView(
     /// "Search everything for …" under a search: the Search tab, same text.
     /// `null` hides it.
     onSearchEverything: ((String) -> Unit)? = null,
+    /// Drawn above the Needs you list while no search is typed: the approval
+    /// key set-up card, when it shows.
+    header: (@Composable () -> Unit)? = null,
+    /// The Set Up Approval Key button on the bridge's notice
+    /// ([ApprovalKeySetUpNotice]); `null` hides it.
+    onSetUpApprovalKey: (() -> Unit)? = null,
 ) {
     Column(modifier.fillMaxSize()) {
         if (decisionsShowsTabs(model)) {
@@ -239,6 +247,9 @@ fun DecisionsListView(
                         .padding(horizontal = 16.dp, vertical = 6.dp),
                 )
             }
+        }
+        if (header != null && model.tab == ForYouTab.OPEN && model.query.isBlank() && model.isSupported != false) {
+            Box(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) { header() }
         }
         PullToRefreshBox(isRefreshing = model.isRefreshing, onRefresh = onRefresh, modifier = Modifier.fillMaxSize()) {
             when (decisionsListState(model)) {
@@ -267,10 +278,16 @@ fun DecisionsListView(
                         Column(Modifier.fillMaxWidth()) {
                             if (decisionsRowOffersSeen(row)) {
                                 SeenSwipeRow(onSeen = { onMarkSeen(row.item) }) {
-                                    DecisionsRowContent(row, onSelect, onOpenConversation, onMarkSeen, onAnswerConsent = onAnswerConsent)
+                                    DecisionsRowContent(
+                                        row, onSelect, onOpenConversation, onMarkSeen,
+                                        onAnswerConsent = onAnswerConsent, onSetUpApprovalKey = onSetUpApprovalKey,
+                                    )
                                 }
                             } else {
-                                DecisionsRowContent(row, onSelect, onOpenConversation, onMarkSeen, onAnswerConsent = onAnswerConsent)
+                                DecisionsRowContent(
+                                    row, onSelect, onOpenConversation, onMarkSeen,
+                                    onAnswerConsent = onAnswerConsent, onSetUpApprovalKey = onSetUpApprovalKey,
+                                )
                             }
                             HorizontalDivider()
                         }
@@ -385,9 +402,11 @@ private fun DecisionsRowContent(
     onMarkSeen: (TrackerItem) -> Unit,
     closedCaption: String? = null,
     onAnswerConsent: (TrackerItem, String) -> Unit = { _, _ -> },
+    onSetUpApprovalKey: (() -> Unit)? = null,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     val answers = decisionsRowAnswers(row)
+    val setUpKey = onSetUpApprovalKey?.takeIf { ApprovalKeySetUpNotice.matches(row.item) }
     Box {
         Column {
             Row(
@@ -425,6 +444,16 @@ private fun DecisionsRowContent(
                         } else {
                             OutlinedButton(onClick = onClick, modifier = semantics) { Text(label) }
                         }
+                    }
+                }
+            }
+            // The bridge's notice that a secret went out as a browser link:
+            // its button opens Settings ▸ Approval keys, on the same line
+            // the consent answers use.
+            if (setUpKey != null) {
+                Row(Modifier.fillMaxWidth().padding(start = 46.dp, end = 16.dp, bottom = 10.dp)) {
+                    OutlinedButton(onClick = setUpKey, modifier = Modifier.testTag("forYou.setUpApprovalKey")) {
+                        Text(ApprovalKeySetUpNotice.BUTTON)
                     }
                 }
             }

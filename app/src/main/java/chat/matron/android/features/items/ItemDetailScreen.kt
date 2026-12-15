@@ -172,6 +172,9 @@ fun ItemDetailScreen(
     refreshMission: (suspend (String) -> Unit)? = null,
     /// Opens a mission page by id (the context block's mission row).
     onOpenMission: ((String) -> Unit)? = null,
+    /// Opens Settings ▸ Approval keys from the bridge's notice that a secret
+    /// went out as a browser link; `null` hides its button.
+    onSetUpApprovalKey: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -490,6 +493,7 @@ fun ItemDetailScreen(
                                     fileSaver.save(a.blobRef, a.name, a.mime) { nullOnFailure { media.image(mediaURL(a)) } }
                                 },
                                 isSavingAttachment = { a -> fileSaver.isSaving(a.blobRef) },
+                                onSetUpApprovalKey = onSetUpApprovalKey,
                                 // Through the shared policy, so an item link in a link chip opens
                                     // in-app and no matron:// URL is ever handed to the OS.
                                     onOpenLink = rememberMessageLinkOpener(),

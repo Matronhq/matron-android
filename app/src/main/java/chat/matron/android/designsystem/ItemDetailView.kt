@@ -38,6 +38,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.platform.testTag
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.compositionLocalOf
@@ -80,6 +81,7 @@ import chat.matron.android.models.StagedAttachment
 import chat.matron.android.models.TrackerAttachment
 import chat.matron.android.models.TrackerComment
 import chat.matron.android.models.TrackerItem
+import chat.matron.android.viewmodels.ApprovalKeySetUpNotice
 import chat.matron.android.models.splitInlineAttachments
 import java.time.Duration
 import java.time.Instant
@@ -468,6 +470,9 @@ fun ItemDetailView(
     /// fetched for one. `null` draws the chips without it.
     onSaveAttachment: ((TrackerAttachment) -> Unit)? = null,
     isSavingAttachment: (TrackerAttachment) -> Boolean = { false },
+    /// The Set Up Approval Key button on the bridge's notice that a secret
+    /// went out as a browser link ([ApprovalKeySetUpNotice]); `null` hides it.
+    onSetUpApprovalKey: (() -> Unit)? = null,
 ) = CompositionLocalProvider(LocalItemAttachmentSave provides ItemAttachmentSave(onSaveAttachment, isSavingAttachment)) {
     val item = model.item
     val rowCount = model.comments.size + model.pending.size
@@ -523,7 +528,9 @@ fun ItemDetailView(
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(ItemTypography.threadSpacing),
             ) {
-                item(key = "header") { Header(model, onOpenConversation, onOpenMission, onTapItemAction, onSendItemSelection) }
+                item(key = "header") {
+                    Header(model, onOpenConversation, onOpenMission, onTapItemAction, onSendItemSelection, onSetUpApprovalKey)
+                }
                 if (hasMeta) item(key = "meta") { Meta(item, onOpenLink) }
                 model.spawnConsent?.let { consent ->
                     // Between the meta row and the body, so the answer sits
@@ -602,6 +609,7 @@ private fun Header(
     onOpenMission: (String) -> Unit,
     onTapItemAction: (String) -> Unit,
     onSendItemSelection: (List<String>) -> Unit,
+    onSetUpApprovalKey: (() -> Unit)? = null,
 ) {
     val item = model.item
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -643,6 +651,11 @@ private fun Header(
                     item.actions, itemChosenAction(item, model.pendingItemTap),
                     enabled = item.state == ItemState.OPEN, onTap = onTapItemAction,
                 )
+            }
+        }
+        if (onSetUpApprovalKey != null && ApprovalKeySetUpNotice.matches(item)) {
+            Button(onClick = onSetUpApprovalKey, modifier = Modifier.testTag("itemDetail.setUpApprovalKey")) {
+                Text(ApprovalKeySetUpNotice.BUTTON)
             }
         }
     }

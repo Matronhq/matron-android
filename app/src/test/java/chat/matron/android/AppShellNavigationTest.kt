@@ -409,6 +409,7 @@ class AppShellNavigationTest {
         override fun pushItem(tab: AppTab, itemID: String) { commands += "pushItem:${tab.name}:$itemID"; push(tab, "item/$itemID") }
         override fun pushMemories() { commands += "pushMemories"; push(AppTab.MISSIONS, "memories") }
         override fun pushMemory(name: String?) { commands += "pushMemory:${name ?: "new"}"; push(AppTab.MISSIONS, AppShellNavigation.memoryRoute(name)) }
+        override fun pushApprovalKeys(tab: AppTab) { commands += "pushApprovalKeys:${tab.name}"; push(tab, AppShellNavigation.APPROVAL_KEYS_ROUTE) }
         override fun popToRoot(tab: AppTab) {
             commands += "popToRoot:${tab.name}"
             if (current != tab) return // a saved stack is not on the controller's back stack
@@ -632,5 +633,45 @@ class AppShellNavigationTest {
         nav.pushMission("ms_1")
         assertTrue("a double title tap must not stack two identical pages", host.commands.isEmpty())
         assertEquals(listOf("!r:s", "mission/ms_1"), nav.chatPath)
+    }
+
+    /// Bugbot (#88): the approval key set-up card and notice open the keys
+    /// screen on the tab that shows them, so Back returns there and the
+    /// mirror and the bar keep that tab, instead of a route only the
+    /// Conversations graph had.
+    @Test
+    fun approvalKeysPushOnTheSelectedTabAndBackReturnsThere() {
+        val host = SimulatedControllerHost()
+        val nav = AppShellNavigation(host).also { host.nav = it }
+        nav.noteDestination(AppTab.CONVERSATIONS, "root-CONVERSATIONS", null)
+        nav.pushChat("!a:s")
+        nav.selectTab(AppTab.DECISIONS)
+        nav.pushDecision("it_1")
+        nav.pushApprovalKeys()
+        assertEquals(AppTab.DECISIONS, nav.tab.value)
+        assertEquals(listOf("item/it_1", "approval-keys"), nav.decisionsPath)
+        assertEquals(listOf(null, "item/it_1", "approval-keys"), host.stack(AppTab.DECISIONS))
+        assertEquals("the Conversations stack is left alone", listOf("!a:s"), nav.chatPath)
+        // A double tap pushes once.
+        nav.pushApprovalKeys()
+        assertEquals(listOf(null, "item/it_1", "approval-keys"), host.stack(AppTab.DECISIONS))
+        assertEquals(1, host.commands.count { it.startsWith("pushApprovalKeys") })
+    }
+
+    @Test
+    fun approvalKeysFromSearchOpenOnForYou() {
+        val host = RecordingHost()
+        val nav = AppShellNavigation(host)
+        nav.selectTab(AppTab.SEARCH)
+        nav.pushApprovalKeys()
+        assertEquals(AppTab.DECISIONS, nav.tab.value)
+        assertEquals(listOf("approval-keys"), nav.decisionsPath)
+    }
+
+    @Test
+    fun approvalKeysMirrorWithoutTheirQuery() {
+        val args = mapOf("setUp" to "true")
+        assertEquals("approval-keys", AppShellNavigation.pathValue("decisions/approval-keys?setUp={setUp}") { args[it] })
+        assertEquals("approval-keys", AppShellNavigation.pathValue("approval-keys?setUp={setUp}") { args[it] })
     }
 }

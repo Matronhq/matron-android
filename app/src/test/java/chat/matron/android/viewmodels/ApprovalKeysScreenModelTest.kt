@@ -26,8 +26,8 @@ class ApprovalKeysScreenModelTest {
         assertEquals("No approval key yet", model.statusTitle)
         assertTrue(model.canSetUp)
         assertFalse(model.canAskAnotherDevice)
-        assertEquals("Not set up", model.summary)
-        assertFalse(model.needsAttention)
+        assertEquals("Set up to open secrets with fingerprint", model.summary)
+        assertTrue(model.needsAttention)
         assertNull(model.fingerprint)
     }
 
@@ -66,6 +66,7 @@ class ApprovalKeysScreenModelTest {
         assertEquals("This device has no key", model.statusTitle)
         assertTrue(model.canAskAnotherDevice)
         assertTrue(model.needsAttention)
+        assertEquals("Add a key to this device", model.summary)
         val row = model.rows.single()
         assertEquals("Added with password and code · 12 Nov 2026", row.detail)
         assertNull(row.state)

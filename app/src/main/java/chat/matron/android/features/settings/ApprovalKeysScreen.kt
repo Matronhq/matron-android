@@ -40,6 +40,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,12 +56,73 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import chat.matron.android.viewmodels.ApprovalCenter.Status
+import chat.matron.android.viewmodels.ApprovalKeySetUpPrompt
 import chat.matron.android.viewmodels.ApprovalKeysScreenModel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.withTimeoutOrNull
+import chat.matron.android.viewmodels.ApprovalCenter
 
 /// The orange iOS uses for "act on this".
 private val AttentionOrange = Color(0xFFE08A00)
+
+/// Settings ▸ Approval keys as a destination. With [offerSetUp] (opened from
+/// the For you set-up card or the bridge's set-up notice) the password-and-
+/// code form opens by itself when a fresh read of the keys finds that no
+/// other device holds one: a first key can only be added that way. It is
+/// offered once per visit, remembered in the entry's saved state with
+/// whether the form is still up, so a form the user dismissed stays closed
+/// and one still open comes back when the screen is rebuilt (a tab switch
+/// or a process restore makes a new model, without the form).
+@Composable
+fun ApprovalKeysRoute(model: ApprovalKeysScreenModel, offerSetUp: Boolean, onBack: () -> Unit, poll: Boolean = true) {
+    var offered by rememberSaveable { mutableStateOf(false) }
+    var formShowing by rememberSaveable { mutableStateOf(false) }
+    if (offerSetUp) {
+        LaunchedEffect(model) {
+            val center = model.center
+            if (!offered) {
+                formShowing = coroutineScope {
+                    // The user opening a form by hand while the read is
+                    // pending spends the offer: one they then dismiss must
+                    // not be reopened by the read's answer.
+                    val byHand = async { model.form.first { it != null }; false }
+                    val decided = async {
+                        awaitFreshRead(center)
+                        ApprovalKeySetUpPrompt.openSetUpForm(center.status.value, ApprovalKeySetUpPrompt.otherLiveKey(center))
+                    }
+                    select { byHand.onAwait { it }; decided.onAwait { it } }.also {
+                        byHand.cancel()
+                        decided.cancel()
+                    }
+                }
+                offered = true
+            }
+            if (formShowing && model.form.value == null) model.beginSetUp()
+            model.form.collect { formShowing = it == ApprovalKeysScreenModel.Form.SetUp }
+        }
+    }
+    ApprovalKeysScreen(model, onBack, poll)
+}
+
+/// Returns once a read of the keys that started after this call has
+/// published its answer: not the status cached since launch, and not a read
+/// of this call's own that a newer one (the screen's poll) overtook, whose
+/// answer is dropped. Retries while reads fail.
+private suspend fun awaitFreshRead(center: ApprovalCenter) {
+    val start = center.readsStarted
+    while (true) {
+        center.refresh()
+        if (center.publishedRead.value > start && center.status.value != Status.Unknown) return
+        // Overtaken by a read still in flight, or failed: wait for the next
+        // answer to publish, then read again; retry after a pause either way.
+        withTimeoutOrNull(3_000) { center.publishedRead.first { it > start } }
+    }
+}
 
 /// Settings ▸ Approval keys: this device's key and its fingerprint, requests
 /// from other devices waiting to be approved, and every key of the account.

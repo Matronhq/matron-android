@@ -43,7 +43,14 @@ class FakeApprovalJournal(
     var refuseEnrolWith: Throwable? = null
     var keysReadError: Throwable? = null
 
+    /// Runs at the start of every keys read, with its number (from 1), so a
+    /// test can hold one read back while another overtakes it.
+    var onKeysRead: (suspend (Int) -> Unit)? = null
+    private var keysReads = 0
+
     override suspend fun approvalKeys(): ApprovalKeysState {
+        val n = ++keysReads
+        onKeysRead?.invoke(n)
         keysReadError?.let { throw it }
         return ApprovalKeysState(enabled, if (enabled) journal else null, keys.toList(), requests.toList())
     }

@@ -94,6 +94,10 @@ class AppShellNavigation(var host: Host? = null) {
         /// Pop the top [count] entries off the Conversations stack (a
         /// coordinator hand-off, see [redirectCoordinatorPush]).
         fun popChats(count: Int)
+
+        /// Push Settings ▸ Approval keys on [tab]'s own stack, offering the
+        /// set-up form ([APPROVAL_KEYS_ROUTE]).
+        fun pushApprovalKeys(tab: AppTab) = Unit
     }
 
     private val _tab = MutableStateFlow(AppTab.CONVERSATIONS)
@@ -433,6 +437,20 @@ class AppShellNavigation(var host: Host? = null) {
         navigateExpecting(AppTab.DECISIONS, value) { host?.pushDecision(itemID) }
     }
 
+    /// Settings ▸ Approval keys from the For you set-up card or the bridge's
+    /// set-up notice: pushed on the SELECTED tab's stack (every tab that can
+    /// show the card or the notice hosts its own copy of the screen), so
+    /// Back returns to where the button was and the bar keeps its tab.
+    /// Search hosts no items; from there it opens on For you, as an item
+    /// hit does. Idempotent for the screen already on top.
+    fun pushApprovalKeys() {
+        val tab = if (_tab.value == AppTab.SEARCH) AppTab.DECISIONS else _tab.value
+        selectTabInternal(tab)
+        if (path(tab).lastOrNull() == APPROVAL_KEYS_ROUTE) return
+        setPath(tab, path(tab) + APPROVAL_KEYS_ROUTE)
+        navigateExpecting(tab, APPROVAL_KEYS_ROUTE) { host?.pushApprovalKeys(tab) }
+    }
+
     /// A Search tab hit on an item: it opens on For you, where items live,
     /// so Back returns to that list rather than to the search.
     fun openItemFromSearch(itemID: String) {
@@ -607,6 +625,10 @@ class AppShellNavigation(var host: Host? = null) {
         const val NEW_MEMORY_SEGMENT = "__new"
         fun memoryRoute(name: String?): String = "memory/${name ?: NEW_MEMORY_SEGMENT}"
 
+        /// Settings ▸ Approval keys' path value on any tab's stack. Its
+        /// route also carries `?setUp=`, which the mirror leaves out.
+        const val APPROVAL_KEYS_ROUTE = "approval-keys"
+
         /// Apple's `missionsVM.isSupported != false`: the tri-state support
         /// flag as the bar reads it — unknown (`null`) and confirmed (`true`)
         /// both show the Missions tab; only a 404 (`false`) hides it.
@@ -624,8 +646,11 @@ class AppShellNavigation(var host: Host? = null) {
         /// route with its argument filled in for everything else.
         fun pathValue(route: String?, argument: (String) -> String?): String? {
             if (route == null || AppTab.entries.any { it.rootRoute == route }) return null
-            val bare = AppTab.entries.firstOrNull { it.routePrefix.isNotEmpty() && route.startsWith(it.routePrefix) }
-                ?.let { route.removePrefix(it.routePrefix) } ?: route
+            // Optional query arguments (`approval-keys?setUp={setUp}`) are
+            // how a screen is opened, not where it is: left out of the path.
+            val path = route.substringBefore('?')
+            val bare = AppTab.entries.firstOrNull { it.routePrefix.isNotEmpty() && path.startsWith(it.routePrefix) }
+                ?.let { path.removePrefix(it.routePrefix) } ?: path
             return when (bare) {
                 "chat/{convoID}" -> argument("convoID")
                 "item/{itemID}" -> argument("itemID")?.let(::itemRoute)
