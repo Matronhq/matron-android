@@ -59,7 +59,13 @@ import chat.matron.android.viewmodels.ApprovalCenter.Status
 import chat.matron.android.viewmodels.ApprovalKeySetUpPrompt
 import chat.matron.android.viewmodels.ApprovalKeysScreenModel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.withTimeoutOrNull
+import chat.matron.android.viewmodels.ApprovalCenter
 
 /// The orange iOS uses for "act on this".
 private val AttentionOrange = Color(0xFFE08A00)
@@ -80,21 +86,42 @@ fun ApprovalKeysRoute(model: ApprovalKeysScreenModel, offerSetUp: Boolean, onBac
         LaunchedEffect(model) {
             val center = model.center
             if (!offered) {
-                // A fresh read, not the status cached since launch: the
-                // keys may have changed since (or the launch read failed).
-                while (true) {
-                    center.refresh()
-                    if (center.loadError.value == null && center.status.value != Status.Unknown) break
-                    delay(3_000)
+                formShowing = coroutineScope {
+                    // The user opening a form by hand while the read is
+                    // pending spends the offer: one they then dismiss must
+                    // not be reopened by the read's answer.
+                    val byHand = async { model.form.first { it != null }; false }
+                    val decided = async {
+                        awaitFreshRead(center)
+                        ApprovalKeySetUpPrompt.openSetUpForm(center.status.value, ApprovalKeySetUpPrompt.otherLiveKey(center))
+                    }
+                    select { byHand.onAwait { it }; decided.onAwait { it } }.also {
+                        byHand.cancel()
+                        decided.cancel()
+                    }
                 }
                 offered = true
-                formShowing = ApprovalKeySetUpPrompt.openSetUpForm(center.status.value, ApprovalKeySetUpPrompt.otherLiveKey(center))
             }
             if (formShowing && model.form.value == null) model.beginSetUp()
             model.form.collect { formShowing = it == ApprovalKeysScreenModel.Form.SetUp }
         }
     }
     ApprovalKeysScreen(model, onBack, poll)
+}
+
+/// Returns once a read of the keys that started after this call has
+/// published its answer: not the status cached since launch, and not a read
+/// of this call's own that a newer one (the screen's poll) overtook, whose
+/// answer is dropped. Retries while reads fail.
+private suspend fun awaitFreshRead(center: ApprovalCenter) {
+    val start = center.readsStarted
+    while (true) {
+        center.refresh()
+        if (center.publishedRead.value > start && center.status.value != Status.Unknown) return
+        // Overtaken by a read still in flight, or failed: wait for the next
+        // answer to publish, then read again; retry after a pause either way.
+        withTimeoutOrNull(3_000) { center.publishedRead.first { it > start } }
+    }
 }
 
 /// Settings ▸ Approval keys: this device's key and its fingerprint, requests

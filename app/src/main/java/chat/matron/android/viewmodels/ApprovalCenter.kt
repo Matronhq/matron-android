@@ -170,6 +170,7 @@ class ApprovalCenter(
             fresh.journal?.let { if (store.lastJournal != it) store.lastJournal = it }
             _loadError.value = null
             recompute()
+            _publishedRead.value = mine
             return fresh
         } catch (_: JournalApiError.NotFound) {
             // A server from before approval keys has no such route: no
@@ -181,6 +182,7 @@ class ApprovalCenter(
             _state.value = absent
             _loadError.value = null
             recompute()
+            _publishedRead.value = mine
             return absent
         } catch (e: CancellationException) {
             throw e
@@ -190,6 +192,14 @@ class ApprovalCenter(
         }
     }
     private val loads = java.util.concurrent.atomic.AtomicLong(0)
+
+    /// Reads are numbered as they start; [publishedRead] is the number of
+    /// the latest one whose answer was published (an overtaken read's is
+    /// dropped). Together they tell a caller when a read newer than some
+    /// moment has landed.
+    val readsStarted: Long get() = loads.get()
+    private val _publishedRead = MutableStateFlow(0L)
+    val publishedRead: StateFlow<Long> = _publishedRead.asStateFlow()
 
     private fun noteDeviceKey(stored: StoredApprovalKey?) {
         _deviceKeyID.value = stored?.keyID
