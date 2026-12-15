@@ -109,7 +109,7 @@ class ApprovalKeyPromptsRenderTest {
     @Test
     fun theFirstKeyCardSitsAboveTheList() {
         forYou(ApprovalKeySetUpPrompt.card(Status.NoAccountKey, "fingerprint", false, null, 0))
-        compose.onNodeWithText("Approve with fingerprint").assertExists()
+        compose.onNodeWithText("Approve with your fingerprint").assertExists()
         compose.onNodeWithText("Set Up").performClick()
         assertEquals(1, opened)
         shoot("for-you-first-key")

@@ -73,14 +73,14 @@ class ApprovalKeySetUpPrompt(
         /// Not Now hides the card for two weeks.
         const val SNOOZE_MS = 14L * 24 * 60 * 60 * 1000
 
-        fun firstKeyTitle(method: String) = "Approve with $method"
+        fun firstKeyTitle(method: String) = "Approve with your $method"
         fun firstKeyBody(method: String) =
-            "Set up an approval key on this device. Secrets your agents share will then open only after $method, " +
+            "Set up an approval key on this device. Secrets your agents share will then open only after you confirm with your $method, " +
                 "and risky approvals will need it too. A stolen password can't approve them."
         const val ADD_DEVICE_TITLE = "Add this device's approval key"
         fun addDeviceBody(method: String) =
             "Your account has a key on another device. Add one here so this device can open secrets and approve " +
-                "risky actions with $method."
+                "risky actions with your $method."
 
         /// The card for [status], or null when it is hidden: on a device that
         /// cannot hold a key ([method] null), when this device has a key or

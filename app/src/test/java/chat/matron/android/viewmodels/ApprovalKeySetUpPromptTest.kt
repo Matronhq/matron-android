@@ -34,9 +34,9 @@ class ApprovalKeySetUpPromptTest {
     fun aNewAccountGetsTheFirstKeyWordsAndSetUpOpensTheForm() = runTest {
         center.refresh()
         val card = assertNotNull(prompt().card)
-        assertEquals("Approve with fingerprint", card.title)
+        assertEquals("Approve with your fingerprint", card.title)
         assertEquals(
-            "Set up an approval key on this device. Secrets your agents share will then open only after fingerprint, " +
+            "Set up an approval key on this device. Secrets your agents share will then open only after you confirm with your fingerprint, " +
                 "and risky approvals will need it too. A stolen password can't approve them.",
             card.body,
         )
@@ -51,7 +51,7 @@ class ApprovalKeySetUpPromptTest {
         assertEquals("Add this device's approval key", card.title)
         assertEquals(
             "Your account has a key on another device. Add one here so this device can open secrets and approve " +
-                "risky actions with fingerprint.",
+                "risky actions with your fingerprint.",
             card.body,
         )
         assertFalse(card.startsSetUp)
@@ -89,7 +89,7 @@ class ApprovalKeySetUpPromptTest {
         // This device's own key is still listed as live, but it is not
         // another device's.
         val card = assertNotNull(prompt().card)
-        assertEquals("Approve with fingerprint", card.title)
+        assertEquals("Approve with your fingerprint", card.title)
         assertFalse(card.startsSetUp)
     }
 
@@ -132,7 +132,7 @@ class ApprovalKeySetUpPromptTest {
     @Test
     fun theWordsFollowTheDevicesBiometric() {
         val card = ApprovalKeySetUpPrompt.card(Status.NoAccountKey, "biometrics", false, null, 0)
-        assertEquals("Approve with biometrics", card?.title)
+        assertEquals("Approve with your biometrics", card?.title)
     }
 
     // MARK: The bridge's notice
