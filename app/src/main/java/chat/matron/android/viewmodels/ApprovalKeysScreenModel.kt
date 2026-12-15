@@ -134,8 +134,9 @@ class ApprovalKeysScreenModel(
             Status.Ready -> "This device can approve"
             Status.NeedsAttach -> "Needs re-attaching"
             Status.WaitingForApproval -> "Waiting for approval"
-            Status.NoAccountKey -> "Not set up"
-            Status.NoDeviceKey, is Status.Unavailable -> "Not on this device"
+            Status.NoAccountKey -> "Set up to open secrets with $method"
+            Status.NoDeviceKey -> "Add a key to this device"
+            is Status.Unavailable -> "Not on this device"
             Status.Revoked, Status.Invalidated -> "Needs a new key"
             Status.Disabled -> "Not available"
             Status.Unknown -> ""
@@ -144,7 +145,7 @@ class ApprovalKeysScreenModel(
     /// The Settings row is marked when the user should act on it.
     val needsAttention: Boolean
         get() = when (status) {
-            Status.NeedsAttach, Status.Revoked, Status.Invalidated, Status.NoDeviceKey -> true
+            Status.NeedsAttach, Status.Revoked, Status.Invalidated, Status.NoDeviceKey, Status.NoAccountKey -> true
             else -> requests.isNotEmpty() && center.canSign
         }
 

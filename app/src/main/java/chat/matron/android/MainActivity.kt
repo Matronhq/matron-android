@@ -124,6 +124,7 @@ import chat.matron.android.features.settings.DeviceSettingsScreen
 import chat.matron.android.features.settings.AgentChatScreen
 import chat.matron.android.features.settings.DevicesScreen
 import chat.matron.android.features.settings.ApprovalKeysScreen
+import chat.matron.android.viewmodels.ApprovalKeySetUpPrompt
 import chat.matron.android.designsystem.ApprovalConfirmHost
 import chat.matron.android.features.settings.NotificationSettingsScreen
 import chat.matron.android.features.settings.PinnedChatsScreen
@@ -1041,6 +1042,15 @@ private fun SignedInApp(
 
     /// One chat / tasks / item-detail destination set per tab that hosts
     /// chats (Conversations, Coordinator), under the tab's route prefix.
+    // Settings ▸ Approval keys, opened from the For you set-up card and the
+    // bridge's notice that a secret went out as a browser link. With no key
+    // on the account the set-up form opens with it.
+    val approvalKeyPrompt = remember(session.userID) { deps.makeApprovalKeySetUpPrompt(session) }
+    val openApprovalKeys: () -> Unit = {
+        val setUp = ApprovalKeySetUpPrompt.openSetUpForm(approvalKeyPrompt.center.status.value)
+        nav.navigate("approval-keys?setUp=$setUp")
+    }
+
     fun NavGraphBuilder.chatDestinations(tab: AppTab) {
         val prefix = tab.routePrefix
         composable(
@@ -1144,6 +1154,7 @@ private fun SignedInApp(
             ItemDetailRoute(
                 deps = deps, session = session, vmCache = vmCache, itemID = itemID,
                 onBack = { nav.popBackStack() },
+                onSetUpApprovalKey = openApprovalKeys,
                 onOpenConversation = onOpenConversation,
                 // `[#12](matron://item/12)` inside the body or a comment pushes
                 // that item over this one (apple #208).
@@ -1410,8 +1421,14 @@ private fun SignedInApp(
                         )
                     }
 
-                    composable("approval-keys") {
+                    composable(
+                        route = "approval-keys?setUp={setUp}",
+                        arguments = listOf(navArgument("setUp") { type = NavType.BoolType; defaultValue = false }),
+                    ) { entry ->
                         val approvalKeys = remember(session.userID) { deps.makeApprovalKeysScreenModel(session) }
+                        // Opened to set a first key up: the form opens straight away.
+                        val setUp = entry.arguments?.getBoolean("setUp") ?: false
+                        LaunchedEffect(entry) { if (setUp) approvalKeys.beginSetUp() }
                         ApprovalKeysScreen(model = approvalKeys, onBack = { nav.popBackStack() })
                     }
 
@@ -1661,6 +1678,7 @@ private fun SignedInApp(
                         ItemDetailRoute(
                             deps = deps, session = session, vmCache = vmCache, itemID = itemID,
                             onBack = { nav.popBackStack() },
+                            onSetUpApprovalKey = openApprovalKeys,
                             onOpenConversation = onOpenConversationFromMissions,
                             resolveItemLink = { num -> deps.trackerItemLinkOutcome(num, session) },
                             onOpenItem = { nav.pushItem(AppTab.MISSIONS.routePrefix, it) },
@@ -1734,6 +1752,8 @@ private fun SignedInApp(
                             onSelect = { shell.pushDecision(it) },
                             onOpenConversation = onOpenConversationFromDecisions,
                             rootGesture = rootSwipe,
+                            approvalKeyPrompt = approvalKeyPrompt,
+                            onSetUpApprovalKey = openApprovalKeys,
                             onSearchEverything = { text ->
                                 tabSearchVM.query = text
                                 sessionScope.launch { tabSearchVM.search() }
@@ -1749,6 +1769,7 @@ private fun SignedInApp(
                         ItemDetailRoute(
                             deps = deps, session = session, vmCache = vmCache, itemID = itemID,
                             onBack = { nav.popBackStack() },
+                            onSetUpApprovalKey = openApprovalKeys,
                             onOpenConversation = onOpenConversationFromDecisions,
                             // A linked item pushes within the Decisions tab too, so
                             // Back returns to the decision the link was tapped in.
@@ -1945,6 +1966,8 @@ private fun ItemDetailRoute(
     /// The mission page this item was pushed over, if any
     /// ([itemDetailHostMissionID]): opening THAT mission pops back to it.
     currentMissionID: String? = null,
+    /// Settings ▸ Approval keys, from the bridge's set-up notice.
+    onSetUpApprovalKey: (() -> Unit)? = null,
 ) {
     val detailVM = remember(itemID) { vmCache.itemDetailViewModel(itemID) }
     val readMemory = remember(session.userID) { ItemReadMemory(deps.preferences) }
@@ -1962,6 +1985,7 @@ private fun ItemDetailRoute(
         missions = deps.journalStore(session),
         refreshMission = { id -> deps.missionsSync(session).refreshMission(id) },
         onOpenMission = { id -> if (id == currentMissionID) onBack() else onOpenMission(id) },
+        onSetUpApprovalKey = onSetUpApprovalKey,
     )
 }
 

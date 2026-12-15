@@ -28,7 +28,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import chat.matron.android.designsystem.ApprovalKeySetUpCard
 import chat.matron.android.designsystem.ForYouCopy
+import chat.matron.android.viewmodels.ApprovalKeySetUpPrompt
 import chat.matron.android.designsystem.DecisionsListModel
 import chat.matron.android.designsystem.DecisionsListView
 import chat.matron.android.designsystem.DecisionsRow
@@ -66,6 +68,12 @@ fun DecisionsScreen(
     rootGesture: Modifier = Modifier,
     /// "Search everything for …": the Search tab with the same text.
     onSearchEverything: ((String) -> Unit)? = null,
+    /// The approval key set-up card's model; `null` never shows the card.
+    approvalKeyPrompt: ApprovalKeySetUpPrompt? = null,
+    /// Opens Settings ▸ Approval keys: the card's Set Up and the bridge's
+    /// notice's button ([ApprovalKeySetUpPrompt.openSetUpForm] says whether
+    /// the set-up form opens with it).
+    onSetUpApprovalKey: (() -> Unit)? = null,
 ) {
     val awaiting by viewModel.awaitingYou.collectAsStateWithLifecycle()
     val isSupported by viewModel.isSupported.collectAsStateWithLifecycle()
@@ -145,6 +153,14 @@ fun DecisionsScreen(
                 val spareRows = remember(spare, titles, filterQuery) {
                     spare.map { DecisionsRow(it, titles[it.originConvoID]) }.filter { decisionsRowMatches(it, filterQuery) }
                 }
+                // Read so the card follows the key's state and Not Now.
+                approvalKeyPrompt?.let { prompt ->
+                    prompt.center.status.collectAsStateWithLifecycle().value
+                    prompt.center.state.collectAsStateWithLifecycle().value
+                    prompt.center.deviceKeyID.collectAsStateWithLifecycle().value
+                    prompt.snoozedAt.collectAsStateWithLifecycle().value
+                }
+                val setUpCard = approvalKeyPrompt?.card
                 DecisionsListView(
                     model = DecisionsListModel(
                         rows = openRows,
@@ -166,6 +182,18 @@ fun DecisionsScreen(
                     onSelectTab = viewModel::selectForYouTab,
                     onShowMoreClosed = viewModel::showMoreDecided,
                     now = now,
+                    header = if (setUpCard != null && onSetUpApprovalKey != null) {
+                        {
+                            ApprovalKeySetUpCard(
+                                setUpCard,
+                                onSetUp = onSetUpApprovalKey,
+                                onNotNow = { approvalKeyPrompt.notNow() },
+                            )
+                        }
+                    } else {
+                        null
+                    },
+                    onSetUpApprovalKey = onSetUpApprovalKey,
                 )
             }
         }
