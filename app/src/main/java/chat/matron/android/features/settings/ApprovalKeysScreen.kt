@@ -57,7 +57,6 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import chat.matron.android.viewmodels.ApprovalCenter.Status
 import chat.matron.android.viewmodels.ApprovalKeySetUpPrompt
-import kotlinx.coroutines.flow.first
 import chat.matron.android.viewmodels.ApprovalKeysScreenModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -67,21 +66,32 @@ private val AttentionOrange = Color(0xFFE08A00)
 
 /// Settings ▸ Approval keys as a destination. With [offerSetUp] (opened from
 /// the For you set-up card or the bridge's set-up notice) the password-and-
-/// code form opens by itself once the keys are read and the account turns
-/// out to have none: a first key can only be added that way. It is offered
-/// once per visit, remembered in the entry's saved state, so a form the
-/// user dismissed does not come back on rotation, a tab switch or a
-/// process restore.
+/// code form opens by itself when a fresh read of the keys finds that no
+/// other device holds one: a first key can only be added that way. It is
+/// offered once per visit, remembered in the entry's saved state with
+/// whether the form is still up, so a form the user dismissed stays closed
+/// and one still open comes back when the screen is rebuilt (a tab switch
+/// or a process restore makes a new model, without the form).
 @Composable
 fun ApprovalKeysRoute(model: ApprovalKeysScreenModel, offerSetUp: Boolean, onBack: () -> Unit, poll: Boolean = true) {
     var offered by rememberSaveable { mutableStateOf(false) }
-    if (offerSetUp && !offered) {
+    var formShowing by rememberSaveable { mutableStateOf(false) }
+    if (offerSetUp) {
         LaunchedEffect(model) {
-            // Waits for a read: a notice tapped before the launch refresh
-            // answered still finds out whether the account has a key.
-            val status = model.center.status.first { it != Status.Unknown }
-            offered = true
-            if (ApprovalKeySetUpPrompt.openSetUpForm(status)) model.beginSetUp()
+            val center = model.center
+            if (!offered) {
+                // A fresh read, not the status cached since launch: the
+                // keys may have changed since (or the launch read failed).
+                while (true) {
+                    center.refresh()
+                    if (center.loadError.value == null && center.status.value != Status.Unknown) break
+                    delay(3_000)
+                }
+                offered = true
+                formShowing = ApprovalKeySetUpPrompt.openSetUpForm(center.status.value, ApprovalKeySetUpPrompt.otherLiveKey(center))
+            }
+            if (formShowing && model.form.value == null) model.beginSetUp()
+            model.form.collect { formShowing = it == ApprovalKeysScreenModel.Form.SetUp }
         }
     }
     ApprovalKeysScreen(model, onBack, poll)

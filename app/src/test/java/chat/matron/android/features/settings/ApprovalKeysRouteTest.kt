@@ -1,5 +1,6 @@
 package chat.matron.android.features.settings
 
+import androidx.compose.runtime.remember
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import chat.matron.android.designsystem.MatronAppearance
@@ -8,11 +9,13 @@ import chat.matron.android.journal.approvals.ApprovalKeyDTO
 import chat.matron.android.platform.ApprovalKeyStore
 import chat.matron.android.platform.SoftwareKeyProvider
 import chat.matron.android.viewmodels.ApprovalCenter
+import chat.matron.android.viewmodels.ApprovalCenter.Status
 import chat.matron.android.viewmodels.ApprovalKeysScreenModel
 import chat.matron.android.viewmodels.FakeApprovalJournal
 import chat.matron.android.viewmodels.InMemoryKeyValueStore
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Rule
 import org.junit.Test
@@ -21,8 +24,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 /// Settings ▸ Approval keys opened from the set-up card or notice: the
-/// password-and-code form opens by itself when the account has no key,
-/// once the keys are read, and only once per visit.
+/// password-and-code form opens by itself when a fresh read finds no other
+/// device's key, only once per visit, and survives the screen being rebuilt.
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class ApprovalKeysRouteTest {
@@ -33,37 +36,44 @@ class ApprovalKeysRouteTest {
         journal, SoftwareKeyProvider(), ApprovalKeyStore(InMemoryKeyValueStore(), "journal.example", "alice"),
         "alice", 7, "Pixel", "journal.example",
     )
-    private val model = ApprovalKeysScreenModel(center)
+    /// The model the route shows: made inside the composition, as the app
+    /// makes it, so a restore rebuilds it without its form.
+    private lateinit var model: ApprovalKeysScreenModel
 
     private fun show(offerSetUp: Boolean = true): StateRestorationTester {
         val tester = StateRestorationTester(compose)
         tester.setContent {
             MatronTheme(appearance = MatronAppearance.Light) {
-                ApprovalKeysRoute(model, offerSetUp = offerSetUp, onBack = {}, poll = false)
+                val m = remember { ApprovalKeysScreenModel(center) }
+                model = m
+                ApprovalKeysRoute(m, offerSetUp = offerSetUp, onBack = {}, poll = false)
             }
         }
         compose.waitForIdle()
         return tester
     }
 
-    private fun read() {
-        runBlocking { center.refresh() }
-        compose.waitForIdle()
+    @Test
+    fun theFormOpensWhenTheAccountHasNoKey() {
+        show()
+        assertEquals(ApprovalKeysScreenModel.Form.SetUp, model.form.value)
     }
 
+    /// The status cached since launch said another device had a key; the
+    /// fresh read finds the account has none, so the form opens.
     @Test
-    fun theFormOpensOnceTheKeysAreReadAndTheAccountHasNone() {
+    fun theOfferIsDecidedOnAFreshReadNotTheCachedStatus() {
+        journal.keys += ApprovalKeyDTO("ab".repeat(32), "", "Tablet", 99)
+        runBlocking { center.refresh() }
+        assertEquals(Status.NoDeviceKey, center.status.value)
+        journal.keys.clear()
         show()
-        // Opened before the launch refresh answered: nothing is known yet.
-        assertNull(model.form.value)
-        read()
         assertEquals(ApprovalKeysScreenModel.Form.SetUp, model.form.value)
     }
 
     @Test
     fun aDismissedFormStaysClosedAfterARestore() {
         val tester = show()
-        read()
         assertEquals(ApprovalKeysScreenModel.Form.SetUp, model.form.value)
         model.closeForm()
         compose.waitForIdle()
@@ -73,17 +83,41 @@ class ApprovalKeysRouteTest {
     }
 
     @Test
+    fun anOpenFormComesBackAfterARestore() {
+        val tester = show()
+        val before = model
+        assertEquals(ApprovalKeysScreenModel.Form.SetUp, model.form.value)
+        tester.emulateSavedInstanceStateRestore()
+        compose.waitForIdle()
+        assertNotSame("the restore made a new model", before, model)
+        assertEquals(ApprovalKeysScreenModel.Form.SetUp, model.form.value)
+    }
+
+    @Test
+    fun aKeyRemovedWithNoOtherLiveKeyGetsTheForm() {
+        runBlocking {
+            center.refresh()
+            center.enrol("secret", "123456")
+            journal.revokeApprovalKey(journal.keys.last().keyID, "secret", "123456")
+        }
+        show()
+        assertEquals(Status.Revoked, center.status.value)
+        assertEquals(ApprovalKeysScreenModel.Form.SetUp, model.form.value)
+    }
+
+    @Test
     fun anAccountWithAKeyElsewhereGetsNoForm() {
         journal.keys += ApprovalKeyDTO("ab".repeat(32), "", "Tablet", 99)
         show()
-        read()
+        assertEquals(Status.NoDeviceKey, center.status.value)
         assertNull(model.form.value)
     }
 
     @Test
     fun fromSettingsTheFormWaitsForTheButton() {
         show(offerSetUp = false)
-        read()
+        runBlocking { center.refresh() }
+        compose.waitForIdle()
         assertNull(model.form.value)
     }
 }

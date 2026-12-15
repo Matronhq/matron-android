@@ -42,18 +42,10 @@ class ApprovalKeySetUpPrompt(
         get() = card(
             status = center.status.value,
             method = center.method,
-            otherLiveKey = otherLiveKey,
+            otherLiveKey = otherLiveKey(center),
             snoozedAt = _snoozedAt.value,
             now = now(),
         )
-
-    /// A live key of the account's other than this device's own (an
-    /// invalidated key is still listed as live, but cannot sign).
-    private val otherLiveKey: Boolean
-        get() {
-            val mine = center.deviceKeyID.value
-            return center.state.value?.keys?.any { it.isLive && it.keyID != mine } ?: false
-        }
 
     /// Not Now: hides the card on this device for [SNOOZE_MS].
     fun notNow() {
@@ -66,9 +58,21 @@ class ApprovalKeySetUpPrompt(
         const val SET_UP = "Set Up"
         const val NOT_NOW = "Not Now"
         /// Whether opening the keys screen from the card or the bridge's
-        /// notice also opens the set-up form: when the account has no key
-        /// yet, password and code is the only way to add one.
-        fun openSetUpForm(status: Status): Boolean = status == Status.NoAccountKey
+        /// notice also opens the set-up form: when no other device has a
+        /// live key (the account has none, or only this device's removed or
+        /// destroyed one), password and code is the only way to add one.
+        fun openSetUpForm(status: Status, otherLiveKey: Boolean): Boolean = when (status) {
+            Status.NoAccountKey -> true
+            Status.Revoked, Status.Invalidated -> !otherLiveKey
+            else -> false
+        }
+
+        /// A live key of the account's other than this device's own (an
+        /// invalidated key is still listed as live, but cannot sign).
+        fun otherLiveKey(center: ApprovalCenter): Boolean {
+            val mine = center.deviceKeyID.value
+            return center.state.value?.keys?.any { it.isLive && it.keyID != mine } ?: false
+        }
 
         /// Not Now hides the card for two weeks.
         const val SNOOZE_MS = 14L * 24 * 60 * 60 * 1000
@@ -98,7 +102,7 @@ class ApprovalKeySetUpPrompt(
                 else -> return null
             }
             return if (firstKey) {
-                Card(firstKeyTitle(method), firstKeyBody(method), startsSetUp = openSetUpForm(status))
+                Card(firstKeyTitle(method), firstKeyBody(method), startsSetUp = openSetUpForm(status, otherLiveKey))
             } else {
                 Card(ADD_DEVICE_TITLE, addDeviceBody(method), startsSetUp = false)
             }

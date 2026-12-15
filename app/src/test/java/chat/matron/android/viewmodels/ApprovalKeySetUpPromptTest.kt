@@ -90,7 +90,19 @@ class ApprovalKeySetUpPromptTest {
         // another device's.
         val card = assertNotNull(prompt().card)
         assertEquals("Approve with your fingerprint", card.title)
-        assertFalse(card.startsSetUp)
+        // No other device can approve a new key: password and code it is.
+        assertTrue(card.startsSetUp)
+    }
+
+    @Test
+    fun setUpOpensTheFormOnlyWhenNoOtherDeviceHasALiveKey() {
+        assertTrue(ApprovalKeySetUpPrompt.openSetUpForm(Status.NoAccountKey, false))
+        assertTrue(ApprovalKeySetUpPrompt.openSetUpForm(Status.Revoked, false))
+        assertTrue(ApprovalKeySetUpPrompt.openSetUpForm(Status.Invalidated, false))
+        assertFalse(ApprovalKeySetUpPrompt.openSetUpForm(Status.Revoked, true))
+        assertFalse(ApprovalKeySetUpPrompt.openSetUpForm(Status.Invalidated, true))
+        assertFalse(ApprovalKeySetUpPrompt.openSetUpForm(Status.NoDeviceKey, true))
+        assertFalse(ApprovalKeySetUpPrompt.openSetUpForm(Status.Ready, false))
     }
 
     @Test
