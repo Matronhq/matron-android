@@ -40,6 +40,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,12 +56,36 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import chat.matron.android.viewmodels.ApprovalCenter.Status
+import chat.matron.android.viewmodels.ApprovalKeySetUpPrompt
+import kotlinx.coroutines.flow.first
 import chat.matron.android.viewmodels.ApprovalKeysScreenModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /// The orange iOS uses for "act on this".
 private val AttentionOrange = Color(0xFFE08A00)
+
+/// Settings ▸ Approval keys as a destination. With [offerSetUp] (opened from
+/// the For you set-up card or the bridge's set-up notice) the password-and-
+/// code form opens by itself once the keys are read and the account turns
+/// out to have none: a first key can only be added that way. It is offered
+/// once per visit, remembered in the entry's saved state, so a form the
+/// user dismissed does not come back on rotation, a tab switch or a
+/// process restore.
+@Composable
+fun ApprovalKeysRoute(model: ApprovalKeysScreenModel, offerSetUp: Boolean, onBack: () -> Unit, poll: Boolean = true) {
+    var offered by rememberSaveable { mutableStateOf(false) }
+    if (offerSetUp && !offered) {
+        LaunchedEffect(model) {
+            // Waits for a read: a notice tapped before the launch refresh
+            // answered still finds out whether the account has a key.
+            val status = model.center.status.first { it != Status.Unknown }
+            offered = true
+            if (ApprovalKeySetUpPrompt.openSetUpForm(status)) model.beginSetUp()
+        }
+    }
+    ApprovalKeysScreen(model, onBack, poll)
+}
 
 /// Settings ▸ Approval keys: this device's key and its fingerprint, requests
 /// from other devices waiting to be approved, and every key of the account.

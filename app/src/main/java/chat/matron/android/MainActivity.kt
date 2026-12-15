@@ -123,8 +123,7 @@ import chat.matron.android.features.settings.CoordinatorSettingRowModel
 import chat.matron.android.features.settings.DeviceSettingsScreen
 import chat.matron.android.features.settings.AgentChatScreen
 import chat.matron.android.features.settings.DevicesScreen
-import chat.matron.android.features.settings.ApprovalKeysScreen
-import chat.matron.android.viewmodels.ApprovalKeySetUpPrompt
+import chat.matron.android.features.settings.ApprovalKeysRoute
 import chat.matron.android.designsystem.ApprovalConfirmHost
 import chat.matron.android.features.settings.NotificationSettingsScreen
 import chat.matron.android.features.settings.PinnedChatsScreen
@@ -696,6 +695,10 @@ private class NavControllerShellHost(private val nav: NavHostController) : AppSh
     /// The Conversations stack may be saved away (another tab showing):
     /// restore it first, then pop; the rule that asked for this switches
     /// to the Coordinator tab right after.
+    override fun pushApprovalKeys(tab: AppTab) {
+        nav.navigate("${tab.routePrefix}${AppShellNavigation.APPROVAL_KEYS_ROUTE}?setUp=true")
+    }
+
     override fun popChats(count: Int) {
         if (nav.currentDestination?.appTab() != AppTab.CONVERSATIONS) switchTab(AppTab.CONVERSATIONS)
         repeat(count) { nav.popBackStack() }
@@ -1040,17 +1043,32 @@ private fun SignedInApp(
     val coordinatorNeedsYou = coordinatorConvoID?.let { id -> currentSummary(groups, id)?.needsUserCount } ?: 0
     val coordinatorTitle = coordinatorConvoID?.let { id -> currentSummary(groups, id)?.title?.ifEmpty { null } ?: id }
 
-    /// One chat / tasks / item-detail destination set per tab that hosts
-    /// chats (Conversations, Coordinator), under the tab's route prefix.
     // Settings ▸ Approval keys, opened from the For you set-up card and the
-    // bridge's notice that a secret went out as a browser link. With no key
-    // on the account the set-up form opens with it.
+    // bridge's notice that a secret went out as a browser link, on the tab
+    // that shows them. With no key on the account the set-up form opens too.
     val approvalKeyPrompt = remember(session.userID) { deps.makeApprovalKeySetUpPrompt(session) }
-    val openApprovalKeys: () -> Unit = {
-        val setUp = ApprovalKeySetUpPrompt.openSetUpForm(approvalKeyPrompt.center.status.value)
-        nav.navigate("approval-keys?setUp=$setUp")
+    val openApprovalKeys: () -> Unit = { shell.pushApprovalKeys() }
+
+    /// Settings ▸ Approval keys on [tab]'s own stack: the set-up card and
+    /// notice push it on whichever tab shows them
+    /// ([AppShellNavigation.pushApprovalKeys]); Settings pushes it on
+    /// Conversations, where Settings lives.
+    fun NavGraphBuilder.approvalKeysDestination(tab: AppTab) {
+        composable(
+            route = "${tab.routePrefix}${AppShellNavigation.APPROVAL_KEYS_ROUTE}?setUp={setUp}",
+            arguments = listOf(navArgument("setUp") { type = NavType.BoolType; defaultValue = false }),
+        ) { entry ->
+            val approvalKeys = remember(session.userID) { deps.makeApprovalKeysScreenModel(session) }
+            ApprovalKeysRoute(
+                model = approvalKeys,
+                offerSetUp = entry.arguments?.getBoolean("setUp") ?: false,
+                onBack = { nav.popBackStack() },
+            )
+        }
     }
 
+    /// One chat / tasks / item-detail destination set per tab that hosts
+    /// chats (Conversations, Coordinator), under the tab's route prefix.
     fun NavGraphBuilder.chatDestinations(tab: AppTab) {
         val prefix = tab.routePrefix
         composable(
@@ -1236,6 +1254,7 @@ private fun SignedInApp(
                         }
                     }
                     chatDestinations(AppTab.COORDINATOR)
+                    approvalKeysDestination(AppTab.COORDINATOR)
                 }
 
                 navigation(route = AppTab.CONVERSATIONS.route, startDestination = AppTab.CONVERSATIONS.rootRoute) {
@@ -1421,16 +1440,7 @@ private fun SignedInApp(
                         )
                     }
 
-                    composable(
-                        route = "approval-keys?setUp={setUp}",
-                        arguments = listOf(navArgument("setUp") { type = NavType.BoolType; defaultValue = false }),
-                    ) { entry ->
-                        val approvalKeys = remember(session.userID) { deps.makeApprovalKeysScreenModel(session) }
-                        // Opened to set a first key up: the form opens straight away.
-                        val setUp = entry.arguments?.getBoolean("setUp") ?: false
-                        LaunchedEffect(entry) { if (setUp) approvalKeys.beginSetUp() }
-                        ApprovalKeysScreen(model = approvalKeys, onBack = { nav.popBackStack() })
-                    }
+                    approvalKeysDestination(AppTab.CONVERSATIONS)
 
                     composable("people") {
                         PeopleScreen(viewModel = peopleVM, onBack = { nav.popBackStack() })
@@ -1524,6 +1534,7 @@ private fun SignedInApp(
                 // hides it from the bar — the shell never selects it while
                 // unsupported.
                 navigation(route = AppTab.MISSIONS.route, startDestination = AppTab.MISSIONS.rootRoute) {
+                    approvalKeysDestination(AppTab.MISSIONS)
                     composable(AppTab.MISSIONS.rootRoute) {
                         ProjectsScreen(
                             viewModel = timelineVM,
@@ -1745,6 +1756,7 @@ private fun SignedInApp(
                 // The Decisions tab (spec §3): its own graph, rooted at the list;
                 // a tapped decision pushes item detail WITHIN this tab.
                 navigation(route = AppTab.DECISIONS.route, startDestination = AppTab.DECISIONS.rootRoute) {
+                    approvalKeysDestination(AppTab.DECISIONS)
                     composable(AppTab.DECISIONS.rootRoute) {
                         DecisionsScreen(
                             viewModel = decisionsVM,
