@@ -252,6 +252,23 @@ class ChatVoiceNoteTimelineTest {
         assertTrue(vm.messages().all { it.voiceNote == VoiceNoteTranscript.Words("w") })
     }
 
+    @Test fun leavingBeforeALookupHasStartedFreesItsSlot() = runTest {
+        // Three notes, each paired with its copy and too old to look up.
+        val items = (1L..3L).flatMap { listOf(note(it), copy(it + 10, "w$it")) }
+        val media = ScriptedMedia()
+        val (vm) = startVM(items, media, nowSeconds = sentAt + 3600)
+        assertTrue(media.asked.isEmpty())
+        // Seen as fresh, a redraw run here and now asks about all three: the
+        // lookups are launched but have not started when the chat stops.
+        vm.now = { Instant.ofEpochSecond(sentAt + 60) }
+        vm.zone = java.time.ZoneOffset.UTC
+        vm.stop()
+        vm.start()
+        runCurrent()
+        // The reopen asks about every note, with every slot free.
+        assertEquals((1..3).map { "https://example.com/media/b$it" }, media.asked.map { it.first })
+    }
+
     @Test fun theJournalsNoneSettlesTheLookup() = runTest {
         val media = ScriptedMedia()
         val (_, snapshots) = startVM(listOf(note(1)), media)
