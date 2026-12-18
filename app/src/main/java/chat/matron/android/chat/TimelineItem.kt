@@ -32,6 +32,10 @@ data class TimelineItem(
     /// prompt answered when a reply targeting it appears — including replies
     /// from the user's other devices.
     val inReplyToEventID: String? = null,
+    /// Set on the user's own voice notes only (an audio [Kind.File] they
+    /// recorded, not an audio file they picked): what the bubble shows
+    /// under the chip. `null` on every other row.
+    val voiceNote: VoiceNoteTranscript? = null,
 ) {
     /// True for the mid-turn streaming-reply placeholder row
     /// (`JournalTimelineMapper.streamingItem`, id `"eph:<messageRef>"`).
@@ -199,5 +203,43 @@ data class TimelineItem(
         /// Catch-all for events we don't render specially yet. UI shows a
         /// placeholder so the event isn't silently dropped.
         data class Unknown(val eventType: String) : Kind
+    }
+}
+
+/// What a voice note's bubble says under its chip.
+///
+/// The words reach the app two ways. The bridge copies them into the
+/// conversation as its own message, "[Voice note transcription]: <words>",
+/// once they reach the agent; the app folds that copy into the note's
+/// bubble ([chat.matron.android.viewmodels.VoiceNoteFold]) rather than
+/// drawing it on its own. Before the copy lands (the agent is busy, say) the
+/// app asks the journal for the words it transcribed at upload.
+sealed interface VoiceNoteTranscript {
+    /// No words known, and nothing says they are coming: just the chip.
+    data object None : VoiceNoteTranscript
+    /// The journal is still transcribing it.
+    data object Transcribing : VoiceNoteTranscript
+    data class Words(val words: String) : VoiceNoteTranscript
+
+    companion object {
+        /// What the bridge writes before a voice note's words in its copy.
+        const val COPY_PREFIX = "[Voice note transcription]:"
+
+        /// The words in a bridge copy, one entry per voice note, or `null`
+        /// when [body] is not a copy. A copy made at the end of a busy turn
+        /// holds every voice note queued during it, one paragraph each, in
+        /// the order they were sent. A paragraph with no words makes the
+        /// whole body not a copy.
+        fun copiedWords(body: String): List<String>? {
+            if (!body.startsWith(COPY_PREFIX)) return null
+            val parts = body.removePrefix(COPY_PREFIX).split("\n\n$COPY_PREFIX")
+            val words = ArrayList<String>(parts.size)
+            for (part in parts) {
+                val trimmed = part.trim()
+                if (trimmed.isEmpty()) return null
+                words.add(trimmed)
+            }
+            return words
+        }
     }
 }

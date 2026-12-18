@@ -1,5 +1,18 @@
 package chat.matron.android.features.chat
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontStyle
+import chat.matron.android.chat.VoiceNoteTranscript
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -269,7 +282,10 @@ private fun RenderedBody(
             val isExpired = attachmentIsExpired(kind.expired, kind.url, isMediaUnavailable)
             val isLoading = attachmentIsLoading(isExpired, kind.url, isDownloadingFile)
             val fileURL = kind.url
-            MessageBubble(style = style, timestamp = item.timestamp, sender = avatarSender) {
+            MessageBubble(
+                style = style, timestamp = item.timestamp, sender = avatarSender,
+                keepTimestampRoom = item.voiceNote != null,
+            ) {
                 AttachmentFile(
                     filename = kind.filename,
                     sizeBytes = kind.sizeBytes,
@@ -278,6 +294,10 @@ private fun RenderedBody(
                     isExpired = isExpired,
                     onTap = if (fileURL != null && onTapFile != null) ({ onTapFile(FileTap(fileURL, kind.filename, kind.mime, kind.sizeBytes)) }) else null,
                     onSave = if (fileURL != null && onSaveFile != null) ({ onSaveFile(FileTap(fileURL, kind.filename, kind.mime, kind.sizeBytes)) }) else null,
+                    isVoiceNote = item.voiceNote != null,
+                    // A voice note's words sit under its chip, above anything
+                    // typed with it.
+                    belowChip = item.voiceNote?.let { note -> { VoiceNoteWords(note) } },
                 )
             }
         }
@@ -665,3 +685,36 @@ class InviteAskHost(
     val state: (eventID: String, ask: ContactInviteAsk) -> InviteAskState,
     val answer: (eventID: String, ask: ContactInviteAsk, approve: Boolean) -> Unit,
 )
+
+/// A voice note's words, under its chip: what was said, marked off by a bar
+/// at the leading edge so it reads apart from anything typed with it.
+/// "Transcribing…" while the journal is still working on them; nothing when
+/// no words are known.
+@Composable
+internal fun VoiceNoteWords(note: VoiceNoteTranscript) {
+    when (note) {
+        is VoiceNoteTranscript.Words -> Row(
+            Modifier
+                .height(IntrinsicSize.Min)
+                .semantics(mergeDescendants = true) {}
+                .testTag("voice-note-transcript"),
+        ) {
+            Box(
+                Modifier
+                    .width(3.dp)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(1.5.dp))
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(note.words, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
+        }
+        VoiceNoteTranscript.Transcribing -> Text(
+            "Transcribing…",
+            style = MaterialTheme.typography.bodyMedium,
+            fontStyle = FontStyle.Italic,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        VoiceNoteTranscript.None -> {}
+    }
+}

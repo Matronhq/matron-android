@@ -244,6 +244,29 @@ class JournalApiTest {
     }
 
     @Test
+    fun mediaTranscriptStatusReadsEachAnswer() = runBlocking {
+        server.enqueue(json(200, """{"status":"done","transcript":"  ship it  "}"""))
+        server.enqueue(json(200, """{"status":"pending"}"""))
+        server.enqueue(json(200, """{"status":"failed"}"""))
+        server.enqueue(json(200, """{"status":"done","transcript":" "}"""))
+        server.enqueue(json(404, """{"error":"not_found"}"""))
+        val api = api(token = "t")
+        assertEquals(JournalApi.MediaTranscriptStatus.Done("ship it"), api.mediaTranscriptStatus("b1", 0))
+        assertEquals(JournalApi.MediaTranscriptStatus.Pending, api.mediaTranscriptStatus("b1", 20))
+        assertEquals(JournalApi.MediaTranscriptStatus.Unavailable, api.mediaTranscriptStatus("b1", 0))
+        assertEquals(JournalApi.MediaTranscriptStatus.Unavailable, api.mediaTranscriptStatus("b1", 0))
+        assertEquals(JournalApi.MediaTranscriptStatus.Unavailable, api.mediaTranscriptStatus("b1", 99))
+        val first = server.takeRequest()
+        assertEquals("/media/b1/transcript?wait=0", first.path)
+        assertEquals("GET", first.method)
+        assertEquals("Bearer t", first.getHeader("Authorization"))
+        assertEquals("/media/b1/transcript?wait=20", server.takeRequest().path)
+        server.takeRequest(); server.takeRequest()
+        // The wait is capped at the journal's 30 seconds.
+        assertEquals("/media/b1/transcript?wait=30", server.takeRequest().path)
+    }
+
+    @Test
     fun uploadMediaPostsRawBytesAndReturnsMediaID() = runBlocking {
         server.enqueue(json(200, """{"media_id":"m-123","size":3,"content_type":"image/png","sha256":"ab"}"""))
         val mediaID = api(token = "t").uploadMedia("PNG".toByteArray(), "image/png")

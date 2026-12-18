@@ -5,6 +5,8 @@ import chat.matron.android.chat.JournalTimelineMapper
 import chat.matron.android.chat.MediaService
 import chat.matron.android.chat.TimelineItem
 import chat.matron.android.chat.TimelineService
+import chat.matron.android.chat.VoiceNoteTranscript
+import chat.matron.android.chat.VoiceTranscriptAnswer
 import chat.matron.android.events.AgentChatCardState
 import chat.matron.android.events.AgentChatRequest
 import chat.matron.android.events.AgentSpawnCardState
@@ -38,6 +40,7 @@ import chat.matron.android.platform.Haptics
 import chat.matron.android.storage.LRUCache
 import chat.matron.android.search.SearchService
 import java.io.File
+import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -946,6 +949,10 @@ class ChatViewModel(
     /// capturing first/last renderable ids and the activity-indicator label.
     private fun applyDerivedRecompute() {
         val consentFold = TimelineConsentFold.read(_items.value)
+        // A voice note's words show in its own bubble; the bridge's copy of
+        // them is not drawn on its own.
+        val voiceFold = VoiceNoteFold.read(_items.value)
+        val voiceLookupsWanted = mutableListOf<String>()
         _agentChatResolutions.value = consentFold.chatResolutions
         _inviteAskResolutions.value = ContactInviteAsk.resolutions(_items.value)
         _coordinatorDecisions.value = consentFold.coordinatorDecisions
@@ -964,11 +971,21 @@ class ChatViewModel(
         var nextHasMultipleSenders = false
         for (original in _items.value) {
             if (original.id in consentFold.hiddenItemRows) continue
+            if (original.id in voiceFold.hiddenCopyRows) continue
             val marker = original.kind as? TimelineItem.Kind.ItemMarker
             val restated = consentFold.restatedItemMarkers[original.id]
-            val item = if (marker != null && restated != null) {
+            var item = if (marker != null && restated != null) {
                 original.copy(kind = TimelineItem.Kind.ItemMarker(marker.eventID, restated))
             } else original
+            val note = item.voiceNote
+            val file = item.kind as? TimelineItem.Kind.File
+            if (note != null && file != null) {
+                val shown = voiceNoteTranscript(
+                    note, copied = voiceFold.words[item.id], url = if (file.expired) null else file.url,
+                    sentAt = item.timestamp, wanted = voiceLookupsWanted,
+                )
+                if (shown != note) item = item.copy(voiceNote = shown)
+            }
             when (val kind = item.kind) {
                 // The trailing activity indicator renders as a fixed footer, NOT a
                 // row (as a row it became the scroll anchor during every bot turn
@@ -1064,6 +1081,96 @@ class ChatViewModel(
             if (row is TimelineRow.Message) row.item.id else row.id
         }.toSet()
         recomputeWindow()
+        voiceLookupsWanted.forEach(::lookUpVoiceTranscript)
+    }
+
+    // MARK: - Voice-note words
+
+    /// What the app learnt from the journal about a voice note's words, keyed
+    /// by the note's media URL. Only asked for while the bridge's copy of the
+    /// words is not in the timeline ([VoiceNoteFold]).
+    private sealed interface VoiceLookup {
+        data object Asking : VoiceLookup
+        data object Transcribing : VoiceLookup
+        data class Words(val words: String) : VoiceLookup
+        data object Nothing : VoiceLookup
+    }
+
+    private val voiceLookups = mutableMapOf<String, VoiceLookup>()
+    /// Notes being asked about now. A handful at a time: opening an old
+    /// conversation full of voice notes must not fire a request for each.
+    private var voiceLookupsInFlight = 0
+
+    /// The clock [voiceNoteTranscript] judges a note's age by; tests pin it.
+    internal var now: () -> Instant = Instant::now
+
+    /// The words a voice note's bubble shows: the bridge's copy when it is in
+    /// the timeline, else the words the note carries (an expired note keeps
+    /// the journal's), else what the journal said. A note that has none of
+    /// these is added to [wanted], to ask the journal.
+    private fun voiceNoteTranscript(
+        note: VoiceNoteTranscript,
+        copied: String?,
+        url: String?,
+        sentAt: Instant,
+        wanted: MutableList<String>,
+    ): VoiceNoteTranscript {
+        if (copied != null) return VoiceNoteTranscript.Words(copied)
+        if (note is VoiceNoteTranscript.Words) return note
+        if (url == null) return VoiceNoteTranscript.None
+        when (val lookup = voiceLookups[url]) {
+            is VoiceLookup.Words -> return VoiceNoteTranscript.Words(lookup.words)
+            VoiceLookup.Transcribing -> return VoiceNoteTranscript.Transcribing
+            VoiceLookup.Nothing -> return VoiceNoteTranscript.None
+            VoiceLookup.Asking -> {}
+            null -> wanted.add(url)
+        }
+        // A fresh note reads "Transcribing…" while the app asks; an older one
+        // waits for the answer silently: its words are almost always there.
+        return if (Duration.between(sentAt, now()) < FRESH_VOICE_NOTE_WINDOW) {
+            VoiceNoteTranscript.Transcribing
+        } else VoiceNoteTranscript.None
+    }
+
+    /// Asks the journal for a voice note's words, waiting while it is still
+    /// transcribing, and redraws the rows when the answer changes what the
+    /// bubble says.
+    private fun lookUpVoiceTranscript(url: String) {
+        if (voiceLookups[url] != null || voiceLookupsInFlight >= MAX_VOICE_LOOKUPS_IN_FLIGHT) return
+        voiceLookups[url] = VoiceLookup.Asking
+        voiceLookupsInFlight++
+        scope.launch {
+            var answer: VoiceLookup = VoiceLookup.Nothing
+            try {
+                var wait = 0
+                for (round in 0 until MAX_VOICE_LOOKUP_ROUNDS) {
+                    when (val reply = media.voiceTranscript(url, wait)) {
+                        is VoiceTranscriptAnswer.Words -> { answer = VoiceLookup.Words(reply.words); break }
+                        VoiceTranscriptAnswer.None -> { answer = VoiceLookup.Nothing; break }
+                        VoiceTranscriptAnswer.Transcribing -> {
+                            answer = VoiceLookup.Transcribing
+                            if (voiceLookups[url] != VoiceLookup.Transcribing) {
+                                voiceLookups[url] = VoiceLookup.Transcribing
+                                applyDerivedRecompute()
+                            }
+                            wait = VOICE_LOOKUP_WAIT_SECONDS
+                        }
+                    }
+                }
+            } finally {
+                // Still transcribing after every round: say nothing rather
+                // than "Transcribing…" for ever. The bridge's copy still lands.
+                // Cancelled (the chat closed): forget it, so a reopen asks again.
+                voiceLookupsInFlight--
+                if (answer == VoiceLookup.Transcribing) answer = VoiceLookup.Nothing
+                if (isActive) {
+                    voiceLookups[url] = answer
+                    applyDerivedRecompute()
+                } else {
+                    voiceLookups.remove(url)
+                }
+            }
+        }
     }
 
     /// Rebuilds [windowedRows] from [rows] and the window size, re-synthesizing a
@@ -1923,6 +2030,17 @@ class ChatViewModel(
 
         /// Cap for both [resolvedImages] and [failedRequests].
         const val MEDIA_CACHE_LIMIT = 100
+
+        /// Most voice notes asked about at once ([lookUpVoiceTranscript]).
+        const val MAX_VOICE_LOOKUPS_IN_FLIGHT = 3
+        /// How many times a note the journal is still transcribing is asked
+        /// about, each after the first a long poll of
+        /// [VOICE_LOOKUP_WAIT_SECONDS].
+        const val MAX_VOICE_LOOKUP_ROUNDS = 6
+        const val VOICE_LOOKUP_WAIT_SECONDS = 20
+        /// How long after sending a note it reads "Transcribing…" while the
+        /// app is still asking the journal.
+        val FRESH_VOICE_NOTE_WINDOW: Duration = Duration.ofMinutes(10)
 
         /// Most matches the in-conversation search walks (apple #172).
         const val CHAT_SEARCH_MATCH_LIMIT = 500

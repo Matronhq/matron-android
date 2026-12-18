@@ -11,6 +11,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Box
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material3.CircularProgressIndicator
@@ -47,6 +48,11 @@ import java.util.Locale
 /// original file where the user picks ([AttachmentSaver]), while a tap on the
 /// chip still opens it. Hosts that pass none draw the chip as before. No Save
 /// on an expired chip (there is nothing to fetch) or while it is downloading.
+///
+/// [isVoiceNote]: a recording the user made in the composer. The chip says
+/// "Voice note" (the recorder's file name says nothing) with a waveform
+/// glyph, and [belowChip] (the note's words) sits between the chip and the
+/// caption typed with it.
 @Composable
 fun AttachmentFile(
     filename: String,
@@ -57,6 +63,8 @@ fun AttachmentFile(
     isExpired: Boolean = false,
     onTap: (() -> Unit)? = null,
     onSave: (() -> Unit)? = null,
+    isVoiceNote: Boolean = false,
+    belowChip: (@Composable () -> Unit)? = null,
 ) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(
@@ -86,7 +94,7 @@ fun AttachmentFile(
                     )
                 } else {
                     Icon(
-                        Icons.Filled.InsertDriveFile,
+                        if (isVoiceNote) Icons.Filled.GraphicEq else Icons.Filled.InsertDriveFile,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(32.dp),
@@ -95,7 +103,7 @@ fun AttachmentFile(
             }
             Column(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    filename,
+                    if (isVoiceNote) VOICE_NOTE_TITLE else filename,
                     style = MaterialTheme.typography.bodyMedium,
                     color = if (isExpired) MaterialTheme.colorScheme.onSurfaceVariant
                     else MaterialTheme.colorScheme.onSurface,
@@ -127,11 +135,16 @@ fun AttachmentFile(
             }
         }
 
+        belowChip?.invoke()
+
         if (caption != null && caption.isNotEmpty()) {
             Text(caption, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
         }
     }
 }
+
+/// What a voice note's chip is called in place of its file name.
+const val VOICE_NOTE_TITLE = "Voice note"
 
 /// The chip's subtitle line: "Expired" for a reaped blob (permanent — wins over
 /// everything), "Downloading…" while the blob fetch is in flight, else the

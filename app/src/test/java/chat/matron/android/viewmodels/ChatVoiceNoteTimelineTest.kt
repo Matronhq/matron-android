@@ -1,0 +1,134 @@
+package chat.matron.android.viewmodels
+
+import chat.matron.android.chat.FakeTimelineService
+import chat.matron.android.chat.JournalTimelineMapper
+import chat.matron.android.chat.MediaService
+import chat.matron.android.chat.TimelineItem
+import chat.matron.android.chat.TimelineService
+import chat.matron.android.chat.VoiceNoteTranscript
+import chat.matron.android.chat.VoiceTranscriptAnswer
+import chat.matron.android.journal.JournalEvent
+import java.time.Instant
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** A voice note and its words, through the view model's render rows. */
+@OptIn(ExperimentalCoroutinesApi::class)
+class ChatVoiceNoteTimelineTest {
+    private val sentAt = 1_000L
+
+    private fun note(seq: Long, ts: Long = sentAt + seq, caption: String? = null) = JournalTimelineMapper.timelineItem(
+        JournalEvent(seq, "room-1", Instant.ofEpochSecond(ts), "user:alice", "file", buildJsonObject {
+            put("blob_ref", "b$seq"); put("name", "voice-note.m4a"); put("content_type", "audio/mp4")
+            caption?.let { put("caption", it) }
+        }),
+        "user:alice", "https://example.com".toHttpUrl(),
+    )!!
+
+    private fun copy(seq: Long, words: String) = JournalTimelineMapper.timelineItem(
+        JournalEvent(seq, "room-1", Instant.ofEpochSecond(sentAt + seq), "agent:box-a", "text", buildJsonObject {
+            put("body", "${VoiceNoteTranscript.COPY_PREFIX} $words")
+        }),
+        "user:alice", "https://example.com".toHttpUrl(),
+    )!!
+
+    /** Answers each transcript request from a queue the test feeds. */
+    private class ScriptedMedia : MediaService {
+        val asked = mutableListOf<Pair<String, Int>>()
+        val answers = Channel<VoiceTranscriptAnswer>(Channel.UNLIMITED)
+        override suspend fun image(url: String): ByteArray? = null
+        override suspend fun voiceTranscript(url: String, waitSeconds: Int): VoiceTranscriptAnswer {
+            asked += url to waitSeconds
+            return answers.receive()
+        }
+    }
+
+    private suspend fun TestScope.startVM(
+        items: List<TimelineItem>,
+        media: MediaService = ScriptedMedia(),
+        nowSeconds: Long = sentAt + 60,
+    ): Pair<ChatViewModel, MutableStateFlow<List<TimelineItem>>> {
+        val snapshots = MutableStateFlow(items)
+        val timeline = object : TimelineService by FakeTimelineService() {
+            override fun items() = snapshots
+        }
+        val vm = ChatViewModel("room-1", timeline, media, backgroundScope, InMemoryKeyValueStore())
+        vm.now = { Instant.ofEpochSecond(nowSeconds) }
+        vm.start()
+        runCurrent()
+        return vm to snapshots
+    }
+
+    private fun ChatViewModel.messages() = rows.value.filterIsInstance<TimelineRow.Message>().map { it.item }
+
+    @Test fun theCopyFoldsIntoTheNotesBubble() = runTest {
+        val (vm) = startVM(listOf(note(1, caption = "and the invoice"), copy(2, "please ship order 42")))
+        val shown = vm.messages()
+        assertEquals(listOf("1"), shown.map { it.id })
+        assertEquals(VoiceNoteTranscript.Words("please ship order 42"), shown.single().voiceNote)
+        assertEquals("and the invoice", (shown.single().kind as TimelineItem.Kind.File).caption)
+    }
+
+    @Test fun beforeTheCopyLandsTheJournalsWordsShow() = runTest {
+        val media = ScriptedMedia()
+        val (vm, snapshots) = startVM(listOf(note(1)), media)
+        // Asked straight away, without waiting; fresh, so "Transcribing…".
+        assertEquals(listOf("https://example.com/media/b1" to 0), media.asked)
+        assertEquals(VoiceNoteTranscript.Transcribing, vm.messages().single().voiceNote)
+        media.answers.send(VoiceTranscriptAnswer.Words("from the journal"))
+        runCurrent()
+        assertEquals(VoiceNoteTranscript.Words("from the journal"), vm.messages().single().voiceNote)
+        // The copy, when it lands, wins and is not drawn on its own.
+        snapshots.value = listOf(note(1), copy(2, "from the copy"))
+        runCurrent()
+        assertEquals(listOf("1"), vm.messages().map { it.id })
+        assertEquals(VoiceNoteTranscript.Words("from the copy"), vm.messages().single().voiceNote)
+        assertEquals(1, media.asked.size)
+    }
+
+    @Test fun aNoteStillTranscribingIsAskedAgainWithALongPoll() = runTest {
+        val media = ScriptedMedia()
+        val (vm) = startVM(listOf(note(1)), media)
+        media.answers.send(VoiceTranscriptAnswer.Transcribing)
+        runCurrent()
+        assertEquals(VoiceNoteTranscript.Transcribing, vm.messages().single().voiceNote)
+        assertEquals(listOf(0, ChatViewModel.VOICE_LOOKUP_WAIT_SECONDS), media.asked.map { it.second })
+        media.answers.send(VoiceTranscriptAnswer.Words("done now"))
+        runCurrent()
+        assertEquals(VoiceNoteTranscript.Words("done now"), vm.messages().single().voiceNote)
+    }
+
+    @Test fun noWordsFromTheJournalShowsJustTheChip() = runTest {
+        val media = ScriptedMedia()
+        val (vm) = startVM(listOf(note(1)), media)
+        media.answers.send(VoiceTranscriptAnswer.None)
+        runCurrent()
+        assertEquals(VoiceNoteTranscript.None, vm.messages().single().voiceNote)
+    }
+
+    @Test fun anOldNoteWaitsForTheAnswerSilently() = runTest {
+        val (vm) = startVM(listOf(note(1)), nowSeconds = sentAt + 3600)
+        assertEquals(VoiceNoteTranscript.None, vm.messages().single().voiceNote)
+    }
+
+    @Test fun atMostThreeNotesAreAskedAboutAtOnce() = runTest {
+        val media = ScriptedMedia()
+        val (vm) = startVM((1L..5L).map { note(it) }, media)
+        assertEquals(3, media.asked.size)
+        // As answers come back, the rest are asked about on the next redraw.
+        repeat(5) { media.answers.send(VoiceTranscriptAnswer.None) }
+        runCurrent()
+        assertEquals((1..5).map { "https://example.com/media/b$it" }, media.asked.map { it.first })
+        assertTrue(vm.messages().all { it.voiceNote == VoiceNoteTranscript.None })
+    }
+}

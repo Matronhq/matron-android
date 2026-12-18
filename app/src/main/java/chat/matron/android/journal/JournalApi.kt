@@ -764,6 +764,44 @@ class JournalApi(
         return data
     }
 
+    /// Where the journal is with a voice note's words
+    /// (`GET /media/:id/transcript`), waiting up to [waitSeconds] (0…30)
+    /// while it is still transcribing. A journal that predates the route
+    /// (404), or any answer other than `done` with words or `pending`, reads
+    /// as [MediaTranscriptStatus.Unavailable].
+    suspend fun mediaTranscriptStatus(blobRef: String, waitSeconds: Int): MediaTranscriptStatus {
+        val wait = waitSeconds.coerceIn(0, 30)
+        // The journal holds the request open for up to `wait` seconds: the
+        // shared client's read timeout would cut a long poll short.
+        val pollClient = if (wait == 0) client else client.newBuilder()
+            .readTimeout((wait + 15).toLong(), java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+        val (status, data) = raw(
+            path = "/media/${pathSegment(blobRef)}/transcript",
+            method = "GET",
+            query = listOf("wait" to wait.toString()),
+            callClient = pollClient,
+        )
+        if (status != 200) return MediaTranscriptStatus.Unavailable
+        val obj = parseJsonObjectOrNull(String(data, Charsets.UTF_8)) ?: return MediaTranscriptStatus.Unavailable
+        return when (obj.stringOrNull("status")) {
+            "done" -> obj.stringOrNull("transcript")?.trim()?.takeIf { it.isNotEmpty() }
+                ?.let { MediaTranscriptStatus.Done(it) } ?: MediaTranscriptStatus.Unavailable
+            "pending" -> MediaTranscriptStatus.Pending
+            else -> MediaTranscriptStatus.Unavailable
+        }
+    }
+
+    /// Where the journal is with a voice note's words.
+    sealed interface MediaTranscriptStatus {
+        /// Transcribed, with words.
+        data class Done(val words: String) : MediaTranscriptStatus
+        data object Pending : MediaTranscriptStatus
+        /// Anything else: transcription off (`none`), `failed`, a `done`
+        /// with no words, or a journal that predates the route.
+        data object Unavailable : MediaTranscriptStatus
+    }
+
     /// Uploads raw media bytes and returns the server's `media_id`, which
     /// callers pass back as the `blob_ref` on a subsequent media `send`.
     ///
@@ -1727,6 +1765,9 @@ class JournalApi(
         rawBody: ByteArray? = null,
         rawContentType: String? = null,
         headers: Map<String, String> = emptyMap(),
+        /// A client of the caller's own (a long poll's longer read timeout);
+        /// the shared one otherwise.
+        callClient: OkHttpClient = client,
     ): Pair<Int, ByteArray> {
         val builder = Request.Builder().url(buildUrl(path, query))
         val sentToken = if (authenticated) token else null
@@ -1749,7 +1790,7 @@ class JournalApi(
             else -> null
         }
         builder.method(method, body)
-        return execute(client.newCall(builder.build()), sentToken)
+        return execute(callClient.newCall(builder.build()), sentToken)
     }
 
     /// Runs [call]. [sentWith]: the token the request carried, if any; its
