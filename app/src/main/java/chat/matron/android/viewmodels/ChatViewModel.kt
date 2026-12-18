@@ -1123,6 +1123,9 @@ class ChatViewModel(
     /// The lookups and retry timers running now, cancelled when the chat
     /// stops: they run on the session's [scope], which outlives the chat.
     private val voiceLookupJobs = mutableSetOf<Job>()
+    /// Bumped when the chat stops: a lookup from before then leaves the
+    /// bookkeeping alone, which [stopVoiceLookups] has already reset.
+    private var voiceLookupGeneration = 0
 
     /// The clock [voiceNoteTranscript] judges a note's age by; tests pin it.
     internal var now: () -> Instant = Instant::now
@@ -1164,6 +1167,7 @@ class ChatViewModel(
         if (voiceLookups[url] != null || voiceLookupsInFlight >= MAX_VOICE_LOOKUPS_IN_FLIGHT) return
         voiceLookups[url] = VoiceLookup.Asking
         voiceLookupsInFlight++
+        val generation = voiceLookupGeneration
         trackVoiceLookupJob {
             var answer: VoiceLookup = VoiceLookup.Nothing
             try {
@@ -1175,7 +1179,7 @@ class ChatViewModel(
                         VoiceTranscriptAnswer.NoAnswer -> { answer = VoiceLookup.Unanswered; break }
                         VoiceTranscriptAnswer.Transcribing -> {
                             answer = VoiceLookup.Transcribing
-                            if (voiceLookups[url] != VoiceLookup.Transcribing) {
+                            if (generation == voiceLookupGeneration && voiceLookups[url] != VoiceLookup.Transcribing) {
                                 voiceLookups[url] = VoiceLookup.Transcribing
                                 applyDerivedRecompute()
                             }
@@ -1186,15 +1190,18 @@ class ChatViewModel(
             } finally {
                 // Still transcribing after every round: say nothing rather
                 // than "Transcribing…" for ever. The bridge's copy still lands.
-                // Cancelled (the chat closed): forget it, so a reopen asks again.
-                voiceLookupsInFlight--
+                // Cancelled because the chat stopped: [stopVoiceLookups]
+                // has already forgotten it, so a reopen asks again.
                 if (answer == VoiceLookup.Transcribing) answer = VoiceLookup.Nothing
-                if (isActive) {
-                    voiceLookups[url] = answer
-                    applyDerivedRecompute()
-                    if (answer == VoiceLookup.Unanswered) forgetUnansweredLookup(url)
-                } else {
-                    voiceLookups.remove(url)
+                if (generation == voiceLookupGeneration) {
+                    voiceLookupsInFlight--
+                    if (isActive) {
+                        voiceLookups[url] = answer
+                        applyDerivedRecompute()
+                        if (answer == VoiceLookup.Unanswered) forgetUnansweredLookup(url)
+                    } else {
+                        voiceLookups.remove(url)
+                    }
                 }
             }
         }
@@ -1220,12 +1227,17 @@ class ChatViewModel(
     }
 
     /// Stops asking about voice notes when the chat stops. Answers already
-    /// in are kept; a cancelled lookup forgets itself, and an unanswered one
-    /// is forgotten here, so a reopen asks again.
+    /// in are kept; every lookup not settled (in flight, or unanswered) is
+    /// forgotten here and now, even one whose job never got to run, so a
+    /// reopen asks again at once with every lookup slot free.
     private fun stopVoiceLookups() {
+        voiceLookupGeneration++
         voiceLookupJobs.toList().forEach { it.cancel() }
         voiceLookupJobs.clear()
-        voiceLookups.values.removeAll { it == VoiceLookup.Unanswered }
+        voiceLookupsInFlight = 0
+        voiceLookups.values.removeAll {
+            it == VoiceLookup.Asking || it == VoiceLookup.Transcribing || it == VoiceLookup.Unanswered
+        }
     }
 
     /// Rebuilds [windowedRows] from [rows] and the window size, re-synthesizing a

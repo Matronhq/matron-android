@@ -10,12 +10,14 @@ import chat.matron.android.chat.VoiceTranscriptAnswer
 import chat.matron.android.journal.JournalEvent
 import java.time.Instant
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -45,13 +47,19 @@ class ChatVoiceNoteTimelineTest {
 
     /** Answers each transcript request from a queue the test feeds, or per
      *  note from [byURL] when it has an answer for that note. */
-    private class ScriptedMedia(val byURL: Map<String, VoiceTranscriptAnswer> = emptyMap()) : MediaService {
+    private class ScriptedMedia(
+        val byURL: Map<String, VoiceTranscriptAnswer> = emptyMap(),
+        /// Holds a cancelled request until its answer comes, as a network
+        /// call that is slow to notice the cancel would.
+        val slowToCancel: Boolean = false,
+    ) : MediaService {
         val asked = mutableListOf<Pair<String, Int>>()
         val answers = Channel<VoiceTranscriptAnswer>(Channel.UNLIMITED)
         override suspend fun image(url: String): ByteArray? = null
         override suspend fun voiceTranscript(url: String, waitSeconds: Int): VoiceTranscriptAnswer {
             asked += url to waitSeconds
-            return byURL[url] ?: answers.receive()
+            byURL[url]?.let { return it }
+            return if (slowToCancel) withContext(NonCancellable) { answers.receive() } else answers.receive()
         }
     }
 
@@ -225,6 +233,23 @@ class ChatVoiceNoteTimelineTest {
         vm.start()
         runCurrent()
         assertEquals(2, media.asked.size)
+    }
+
+    @Test fun aReopenAsksAgainBeforeTheCancelledLookupsHaveFinished() = runTest {
+        // The lookups cancelled by leaving have not wound up yet when the
+        // chat reopens: the reopen still asks at once, with every slot free.
+        val media = ScriptedMedia(slowToCancel = true)
+        val (vm) = startVM((1L..3L).map { note(it) }, media)
+        assertEquals(3, media.asked.size)
+        vm.stop()
+        vm.start()
+        runCurrent()
+        assertEquals(6, media.asked.size)
+        // Three answers wind up the cancelled lookups; three more answer
+        // the reopen's.
+        repeat(6) { media.answers.send(VoiceTranscriptAnswer.Words("w")) }
+        runCurrent()
+        assertTrue(vm.messages().all { it.voiceNote == VoiceNoteTranscript.Words("w") })
     }
 
     @Test fun theJournalsNoneSettlesTheLookup() = runTest {
