@@ -82,6 +82,8 @@ import chat.matron.android.journal.CredentialRevocationMonitor
 import chat.matron.android.journal.CredentialSignal
 import chat.matron.android.journal.LegacyStoreFileMove
 import chat.matron.android.push.JournalPushService
+import chat.matron.android.push.NotificationAnswerCheck
+import chat.matron.android.push.NotificationAnswerOutcome
 import chat.matron.android.push.PushService
 import chat.matron.android.push.FirebasePush
 import chat.matron.android.push.PushKeyStore
@@ -455,19 +457,17 @@ class AppDependencies(
      * A button tapped on an item's notification: the same answer a tap on
      * the item's own button sends (the label as both the action and the
      * comment's text). It may run with no activity and no session core, so
-     * it uses the stored session and a plain API client. Returns whether
-     * the journal took the answer.
+     * it uses the stored session and a plain API client.
+     *
+     * It reads the item first. A question that must be answered in the app
+     * (a consent card, a signed answer, several answers at once) or a
+     * button the item no longer offers is not sent ([NotificationAnswerCheck]).
+     * Nor is anything when the item can't be read (a notification left
+     * from another account, or no connection).
      */
-    suspend fun answerItem(answer: PushNotificationActions.Answer): Boolean {
-        val session = runCatching { auth.restoreSession() }.getOrNull() ?: return false
-        val api = JournalApi(session.homeserverURL, sharedClient, session.accessToken)
-        return runCatching {
-            api.commentItem(
-                id = answer.itemID, body = answer.label, attachments = emptyList(),
-                idempotencyKey = java.util.UUID.randomUUID().toString(), action = answer.label,
-                replyTo = answer.replyTo, replaces = null, selected = null,
-            )
-        }.isSuccess
+    suspend fun answerItem(answer: PushNotificationActions.Answer): NotificationAnswerOutcome {
+        val session = runCatching { auth.restoreSession() }.getOrNull() ?: return NotificationAnswerOutcome.OPEN_IN_APP
+        return NotificationAnswerCheck.answer(answer, JournalApi(session.homeserverURL, sharedClient, session.accessToken))
     }
 
     /**

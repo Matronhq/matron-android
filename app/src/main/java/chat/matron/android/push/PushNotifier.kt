@@ -181,13 +181,30 @@ class PushNotifier(private val context: Context) {
     /// notification it was tapped on. A failure does not say whether it
     /// arrived, so this says only that it is unconfirmed; it carries no
     /// buttons, and a tap opens the item.
+    fun showUnconfirmed(answer: PushNotificationActions.Answer, tag: String, title: String, convoID: String?) =
+        showWithoutButtons(
+            answer, tag, title, convoID, subtitle = "Not confirmed: ${answer.label}",
+            body = "Your answer may not have reached the journal. Open the item to check before answering again.",
+        )
+
+    /// A tap the app would not send from the notification (see
+    /// [NotificationAnswerCheck]): the notification comes back, with no
+    /// buttons, asking the user to answer in the app. A tap on it opens the
+    /// item.
+    fun showAskToOpen(answer: PushNotificationActions.Answer, tag: String, title: String, convoID: String?) =
+        showWithoutButtons(
+            answer, tag, title, convoID, subtitle = "Not sent: ${answer.label}",
+            body = "Open this in Matron to answer it.",
+        )
+
     @SuppressLint("MissingPermission")
-    fun showUnconfirmed(answer: PushNotificationActions.Answer, tag: String, title: String, convoID: String?) {
+    private fun showWithoutButtons(
+        answer: PushNotificationActions.Answer, tag: String, title: String, convoID: String?, subtitle: String, body: String,
+    ) {
         if (!manager.areNotificationsEnabled()) return
         ensureChannels()
         val display = PushDisplay(
-            title = title, subtitle = "Not confirmed: ${answer.label}",
-            body = "Your answer may not have reached the journal. Open the item to check before answering again.",
+            title = title, subtitle = subtitle, body = body,
             convoID = convoID.orEmpty(), seq = null, kind = "attention", itemID = answer.itemID,
             actions = emptyList(), replyTo = null, badge = null,
         )
