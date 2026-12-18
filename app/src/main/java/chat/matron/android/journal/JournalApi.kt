@@ -767,8 +767,10 @@ class JournalApi(
     /// Where the journal is with a voice note's words
     /// (`GET /media/:id/transcript`), waiting up to [waitSeconds] (0…30)
     /// while it is still transcribing. A journal that predates the route
-    /// (404), or any answer other than `done` with words or `pending`, reads
-    /// as [MediaTranscriptStatus.Unavailable].
+    /// (404), or its own `none`/`failed`, reads as
+    /// [MediaTranscriptStatus.Unavailable]; any other refusal, or a body that
+    /// is not the route's JSON, as [MediaTranscriptStatus.NoAnswer]. A
+    /// transport failure throws.
     suspend fun mediaTranscriptStatus(blobRef: String, waitSeconds: Int): MediaTranscriptStatus {
         val wait = waitSeconds.coerceIn(0, 30)
         // The journal holds the request open for up to `wait` seconds: the
@@ -782,8 +784,9 @@ class JournalApi(
             query = listOf("wait" to wait.toString()),
             callClient = pollClient,
         )
-        if (status != 200) return MediaTranscriptStatus.Unavailable
-        val obj = parseJsonObjectOrNull(String(data, Charsets.UTF_8)) ?: return MediaTranscriptStatus.Unavailable
+        if (status == 404) return MediaTranscriptStatus.Unavailable
+        if (status != 200) return MediaTranscriptStatus.NoAnswer
+        val obj = parseJsonObjectOrNull(String(data, Charsets.UTF_8)) ?: return MediaTranscriptStatus.NoAnswer
         return when (obj.stringOrNull("status")) {
             "done" -> obj.stringOrNull("transcript")?.trim()?.takeIf { it.isNotEmpty() }
                 ?.let { MediaTranscriptStatus.Done(it) } ?: MediaTranscriptStatus.Unavailable
@@ -800,6 +803,9 @@ class JournalApi(
         /// Anything else: transcription off (`none`), `failed`, a `done`
         /// with no words, or a journal that predates the route.
         data object Unavailable : MediaTranscriptStatus
+        /// The journal did not answer the question (a server error, say):
+        /// worth asking again later.
+        data object NoAnswer : MediaTranscriptStatus
     }
 
     /// Uploads raw media bytes and returns the server's `media_id`, which

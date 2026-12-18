@@ -37,8 +37,11 @@ sealed interface VoiceTranscriptAnswer {
     /// Still transcribing when the wait ran out.
     data object Transcribing : VoiceTranscriptAnswer
     /// No words, and none coming from the journal: transcription is off, it
-    /// failed, the note was silent, or the request did not get through.
+    /// failed, the note was silent, or the journal has no such route.
     data object None : VoiceTranscriptAnswer
+    /// The request got no answer (offline, a timeout, a server error): worth
+    /// asking again later.
+    data object NoAnswer : VoiceTranscriptAnswer
 }
 
 /// Outcome of a media fetch where the caller needs to tell "gone forever" from

@@ -127,19 +127,75 @@ class VoiceNoteFoldTest {
         assertTrue(VoiceNoteFold.read(listOf(note(1), streaming)).hiddenCopyRows.isEmpty())
     }
 
-    @Test fun anExpiredNoteWithTheJournalsWordsStillTakesItsCopy() {
+    @Test fun anExpiredNoteIsPairedByTheWordsTheJournalKept() {
         val expired = map(1, "file", "user:alice", 1, buildJsonObject {
             put("name", "voice-note.m4a"); put("content_type", "audio/mp4"); put("expired", true)
             put("transcript", "kept by the journal")
         })
         assertEquals(VoiceNoteTranscript.Words("kept by the journal"), expired.voiceNote)
-        val fold = VoiceNoteFold.read(listOf(expired, note(2), copy(3, "first", "second")))
-        assertEquals(mapOf("1" to "first", "2" to "second"), fold.words)
+        val known = mapOf("1" to "kept by the journal")
+        val fold = VoiceNoteFold.read(listOf(expired, note(2), copy(3, "kept by the journal", "second")), known)
+        assertEquals(mapOf("1" to "kept by the journal", "2" to "second"), fold.words)
     }
 
     @Test fun aRecordedNoteStartsWithNoWords() {
         val item = note(1)
         assertEquals(VoiceNoteTranscript.None, item.voiceNote)
         assertTrue(item.kind is TimelineItem.Kind.File)
+    }
+
+    // --- pairing by words ---------------------------------------------------
+
+    @Test fun twoNotesCopiedAfterTheSecondSwapByOrderAlone() {
+        // Two notes seconds apart; both copies land after the second. Order
+        // alone gives the first copy to the most recent note: a swap.
+        val items = listOf(note(1), note(2), copy(3, "first note"), copy(4, "second note"))
+        assertEquals(mapOf("2" to "first note", "1" to "second note"), VoiceNoteFold.read(items).words)
+    }
+
+    @Test fun theJournalsWordsPairEachCopyWithItsOwnNote() {
+        val items = listOf(note(1), note(2), copy(3, "first note"), copy(4, "second note"))
+        val known = mapOf("1" to "first note", "2" to "second note")
+        val fold = VoiceNoteFold.read(items, known)
+        assertEquals(mapOf("1" to "first note", "2" to "second note"), fold.words)
+        assertEquals(setOf("3", "4"), fold.hiddenCopyRows)
+    }
+
+    @Test fun oneKnownNoteIsEnoughToPairBoth() {
+        // Only the first note's words are known: its copy finds it by text,
+        // and the second copy goes by order to the note left.
+        val items = listOf(note(1), note(2), copy(3, "first note"), copy(4, "second note"))
+        val fold = VoiceNoteFold.read(items, mapOf("1" to "first note"))
+        assertEquals(mapOf("1" to "first note", "2" to "second note"), fold.words)
+    }
+
+    @Test fun aWordMatchTakesTheMostRecentNoteWithThoseWords() {
+        val items = listOf(note(1), note(2), copy(3, "yes"))
+        val fold = VoiceNoteFold.read(items, mapOf("1" to "yes", "2" to "yes"))
+        assertEquals(mapOf("2" to "yes"), fold.words)
+    }
+
+    @Test fun aKnownNoteWhoseWordsMatchNothingNeverTakesAParagraphByOrder() {
+        // Note 2's journal words differ from the copy: it is someone else's
+        // copy, so it goes to note 1, the only note with unknown words.
+        val items = listOf(note(1), note(2), copy(3, "other words"))
+        val fold = VoiceNoteFold.read(items, mapOf("2" to "note two"))
+        assertEquals(mapOf("1" to "other words"), fold.words)
+        // With no unknown note to take it, the copy stays on its own.
+        val alone = VoiceNoteFold.read(listOf(note(2), copy(3, "other words")), mapOf("2" to "note two"))
+        assertTrue(alone.hiddenCopyRows.isEmpty())
+    }
+
+    @Test fun aBusyTurnsCopyMixesWordsAndOrder() {
+        val items = listOf(note(1), note(2), note(3), copy(4, "one", "two", "three"))
+        val fold = VoiceNoteFold.read(items, mapOf("3" to "three", "1" to "one"))
+        assertEquals(mapOf("1" to "one", "2" to "two", "3" to "three"), fold.words)
+    }
+
+    @Test fun tooFewUnknownNotesLeavesTheWholeCopyAlone() {
+        val items = listOf(note(1), note(2), copy(3, "one", "two"))
+        val fold = VoiceNoteFold.read(items, mapOf("1" to "one", "2" to "something else"))
+        assertTrue(fold.hiddenCopyRows.isEmpty())
+        assertTrue(fold.words.isEmpty())
     }
 }

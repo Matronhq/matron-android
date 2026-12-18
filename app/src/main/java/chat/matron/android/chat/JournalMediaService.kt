@@ -60,12 +60,13 @@ class JournalMediaService(
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (error: Throwable) {
-            return VoiceTranscriptAnswer.None
+            return VoiceTranscriptAnswer.NoAnswer
         }
         return when (status) {
             is JournalApi.MediaTranscriptStatus.Done -> VoiceTranscriptAnswer.Words(status.words)
             JournalApi.MediaTranscriptStatus.Pending -> VoiceTranscriptAnswer.Transcribing
             JournalApi.MediaTranscriptStatus.Unavailable -> VoiceTranscriptAnswer.None
+            JournalApi.MediaTranscriptStatus.NoAnswer -> VoiceTranscriptAnswer.NoAnswer
         }
     }
 

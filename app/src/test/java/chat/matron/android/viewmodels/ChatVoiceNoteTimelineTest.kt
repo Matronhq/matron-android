@@ -13,6 +13,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.buildJsonObject
@@ -42,14 +43,15 @@ class ChatVoiceNoteTimelineTest {
         "user:alice", "https://example.com".toHttpUrl(),
     )!!
 
-    /** Answers each transcript request from a queue the test feeds. */
-    private class ScriptedMedia : MediaService {
+    /** Answers each transcript request from a queue the test feeds, or per
+     *  note from [byURL] when it has an answer for that note. */
+    private class ScriptedMedia(val byURL: Map<String, VoiceTranscriptAnswer> = emptyMap()) : MediaService {
         val asked = mutableListOf<Pair<String, Int>>()
         val answers = Channel<VoiceTranscriptAnswer>(Channel.UNLIMITED)
         override suspend fun image(url: String): ByteArray? = null
         override suspend fun voiceTranscript(url: String, waitSeconds: Int): VoiceTranscriptAnswer {
             asked += url to waitSeconds
-            return answers.receive()
+            return byURL[url] ?: answers.receive()
         }
     }
 
@@ -88,11 +90,12 @@ class ChatVoiceNoteTimelineTest {
         media.answers.send(VoiceTranscriptAnswer.Words("from the journal"))
         runCurrent()
         assertEquals(VoiceNoteTranscript.Words("from the journal"), vm.messages().single().voiceNote)
-        // The copy, when it lands, wins and is not drawn on its own.
-        snapshots.value = listOf(note(1), copy(2, "from the copy"))
+        // The copy, when it lands (the same words, verbatim), is not drawn on
+        // its own, and the note is not asked about again.
+        snapshots.value = listOf(note(1), copy(2, "from the journal"))
         runCurrent()
         assertEquals(listOf("1"), vm.messages().map { it.id })
-        assertEquals(VoiceNoteTranscript.Words("from the copy"), vm.messages().single().voiceNote)
+        assertEquals(VoiceNoteTranscript.Words("from the journal"), vm.messages().single().voiceNote)
         assertEquals(1, media.asked.size)
     }
 
@@ -130,5 +133,65 @@ class ChatVoiceNoteTimelineTest {
         runCurrent()
         assertEquals((1..5).map { "https://example.com/media/b$it" }, media.asked.map { it.first })
         assertTrue(vm.messages().all { it.voiceNote == VoiceNoteTranscript.None })
+    }
+
+    @Test fun theJournalsWordsUndoASwapMadeByOrder() = runTest {
+        // Two notes seconds apart, both copied after the second: by order
+        // alone the words swap. The fresh notes are looked up even though
+        // paired, and their journal words put each copy back.
+        val media = ScriptedMedia()
+        val items = listOf(note(1), note(2), copy(3, "first note"), copy(4, "second note"))
+        val (vm) = startVM(items, media)
+        assertEquals(
+            listOf(VoiceNoteTranscript.Words("second note"), VoiceNoteTranscript.Words("first note")),
+            vm.messages().map { it.voiceNote },
+        )
+        assertEquals(listOf("https://example.com/media/b1", "https://example.com/media/b2"), media.asked.map { it.first })
+        media.answers.send(VoiceTranscriptAnswer.Words("first note"))
+        media.answers.send(VoiceTranscriptAnswer.Words("second note"))
+        runCurrent()
+        assertEquals(listOf("1", "2"), vm.messages().map { it.id })
+        assertEquals(
+            listOf(VoiceNoteTranscript.Words("first note"), VoiceNoteTranscript.Words("second note")),
+            vm.messages().map { it.voiceNote },
+        )
+    }
+
+    @Test fun anOlderPairedNoteIsNotLookedUp() = runTest {
+        val media = ScriptedMedia()
+        val (vm) = startVM(listOf(note(1), copy(2, "words")), media, nowSeconds = sentAt + 3600)
+        assertTrue(media.asked.isEmpty())
+        assertEquals(VoiceNoteTranscript.Words("words"), vm.messages().single().voiceNote)
+    }
+
+    @Test fun aLookupWithNoAnswerIsAskedAgainLater() = runTest {
+        val media = ScriptedMedia()
+        val (vm, snapshots) = startVM(listOf(note(1)), media)
+        media.answers.send(VoiceTranscriptAnswer.NoAnswer)
+        runCurrent()
+        assertEquals(1, media.asked.size)
+        // Not settled: a redraw soon after does not ask again...
+        snapshots.value = listOf(note(1), copy(9, "unrelated"))
+        runCurrent()
+        assertEquals(1, media.asked.size)
+        // ...but one after the wait does.
+        advanceTimeBy(ChatViewModel.VOICE_LOOKUP_RETRY_AFTER.toMillis() + 1)
+        snapshots.value = listOf(note(1))
+        runCurrent()
+        assertEquals(2, media.asked.size)
+        media.answers.send(VoiceTranscriptAnswer.Words("got it"))
+        runCurrent()
+        assertEquals(VoiceNoteTranscript.Words("got it"), vm.messages().single().voiceNote)
+    }
+
+    @Test fun theJournalsNoneSettlesTheLookup() = runTest {
+        val media = ScriptedMedia()
+        val (_, snapshots) = startVM(listOf(note(1)), media)
+        media.answers.send(VoiceTranscriptAnswer.None)
+        runCurrent()
+        advanceTimeBy(ChatViewModel.VOICE_LOOKUP_RETRY_AFTER.toMillis() + 1)
+        snapshots.value = listOf(note(1), note(2))
+        runCurrent()
+        assertEquals(listOf("https://example.com/media/b1", "https://example.com/media/b2"), media.asked.map { it.first })
     }
 }

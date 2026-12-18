@@ -285,6 +285,10 @@ private fun RenderedBody(
             MessageBubble(
                 style = style, timestamp = item.timestamp, sender = avatarSender,
                 keepTimestampRoom = item.voiceNote != null,
+                // Long-press Copy, as on a text bubble: a voice note's words
+                // (and anything typed with it) are what the copy bubble used
+                // to offer before it was folded in here.
+                copyText = voiceNoteCopyText(item.voiceNote, kind.caption),
             ) {
                 AttachmentFile(
                     filename = kind.filename,
@@ -717,4 +721,12 @@ internal fun VoiceNoteWords(note: VoiceNoteTranscript) {
         )
         VoiceNoteTranscript.None -> {}
     }
+}
+
+/// What long-press Copy puts on the clipboard for a voice note: its words,
+/// then the caption typed with it. `null` (no menu) for any other file, or a
+/// note whose words are not known.
+internal fun voiceNoteCopyText(note: VoiceNoteTranscript?, caption: String?): String? {
+    val words = (note as? VoiceNoteTranscript.Words)?.words ?: return null
+    return if (caption.isNullOrEmpty()) words else "$words\n\n$caption"
 }
