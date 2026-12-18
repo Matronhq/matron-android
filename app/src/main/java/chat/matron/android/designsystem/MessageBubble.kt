@@ -10,6 +10,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -62,6 +63,11 @@ fun MessageBubble(
     timestamp: Instant? = null,
     sender: String? = null,
     copyText: String? = null,
+    /// Keeps room for [timestamp] however wide [content] grows: the content
+    /// wraps short of the time instead of pushing it out of the bubble. For
+    /// a file chip with words under it (a voice note's transcript, a long
+    /// caption), which would otherwise fill the row and lose its time.
+    keepTimestampRoom: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val colors = MatronThemeColors.current
@@ -90,7 +96,13 @@ fun MessageBubble(
                 verticalAlignment = Alignment.Bottom,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                content()
+                CompositionLocalProvider(LocalBubbleLongPress provides copy.openFromChild) {
+                    if (keepTimestampRoom && timestamp != null) {
+                        Box(Modifier.weight(1f, fill = false)) { content() }
+                    } else {
+                        content()
+                    }
+                }
                 if (timestamp != null) {
                     Text(
                         text = timeFormatter.format(timestamp.atZone(ZoneId.systemDefault())),

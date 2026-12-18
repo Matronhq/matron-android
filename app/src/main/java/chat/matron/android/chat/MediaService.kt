@@ -24,6 +24,24 @@ interface MediaService {
     /// [JournalMediaService] overrides it to surface the 404.
     suspend fun fetchOutcome(url: String): MediaFetchOutcome =
         image(url)?.let { MediaFetchOutcome.Data(it) } ?: MediaFetchOutcome.Failure
+
+    /// The words the journal transcribed a voice note into at upload
+    /// (`GET /media/:id/transcript`), waiting up to [waitSeconds] while it is
+    /// still working on them. Default: no journal to ask (fakes, previews).
+    suspend fun voiceTranscript(url: String, waitSeconds: Int): VoiceTranscriptAnswer = VoiceTranscriptAnswer.None
+}
+
+/// The journal's answer about a voice note's words.
+sealed interface VoiceTranscriptAnswer {
+    data class Words(val words: String) : VoiceTranscriptAnswer
+    /// Still transcribing when the wait ran out.
+    data object Transcribing : VoiceTranscriptAnswer
+    /// No words, and none coming from the journal: transcription is off, it
+    /// failed, the note was silent, or the journal has no such route.
+    data object None : VoiceTranscriptAnswer
+    /// The request got no answer (offline, a timeout, a server error): worth
+    /// asking again later.
+    data object NoAnswer : VoiceTranscriptAnswer
 }
 
 /// Outcome of a media fetch where the caller needs to tell "gone forever" from

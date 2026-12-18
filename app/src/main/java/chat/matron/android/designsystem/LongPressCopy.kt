@@ -13,6 +13,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -54,6 +55,12 @@ internal class LongPressCopy(
             }
         }
 
+    /// Opens the menu from a child that takes the long-press itself (a
+    /// clickable chip inside the bubble), which does its own haptic. `null`
+    /// with no text.
+    val openFromChild: (() -> Unit)?
+        get() = if (text == null) null else ({ menuOpen = true })
+
     /// Puts the text on the clipboard and confirms it.
     fun copy() {
         val copied = text ?: return
@@ -75,6 +82,11 @@ internal class LongPressCopy(
         }
     }
 }
+
+/// The bubble's long-press Copy, for a clickable child inside it: a
+/// clickable takes the press, so the bubble never sees the long-press, and
+/// the child passes it on with this ([LongPressCopy.openFromChild]).
+internal val LocalBubbleLongPress = staticCompositionLocalOf<(() -> Unit)?> { null }
 
 @Composable
 internal fun rememberLongPressCopy(text: String?): LongPressCopy {

@@ -53,6 +53,23 @@ class JournalMediaService(
         return MediaFetchOutcome.Data(bytes)
     }
 
+    override suspend fun voiceTranscript(url: String, waitSeconds: Int): VoiceTranscriptAnswer {
+        val blobRef = blobRef(url, api.serverURL) ?: return VoiceTranscriptAnswer.None
+        val status = try {
+            api.mediaTranscriptStatus(blobRef, waitSeconds)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (error: Throwable) {
+            return VoiceTranscriptAnswer.NoAnswer
+        }
+        return when (status) {
+            is JournalApi.MediaTranscriptStatus.Done -> VoiceTranscriptAnswer.Words(status.words)
+            JournalApi.MediaTranscriptStatus.Pending -> VoiceTranscriptAnswer.Transcribing
+            JournalApi.MediaTranscriptStatus.Unavailable -> VoiceTranscriptAnswer.None
+            JournalApi.MediaTranscriptStatus.NoAnswer -> VoiceTranscriptAnswer.NoAnswer
+        }
+    }
+
     companion object {
         /// Extracts the blob reference from a URL of the form
         /// `serverURL/media/<ref>`. `internal` so the extraction logic can be

@@ -72,6 +72,7 @@ object JournalTimelineMapper {
     fun timelineItem(event: JournalEvent, ownSender: String, serverURL: HttpUrl): TimelineItem? {
         val payload = event.payload
         var inReplyTo: String? = null
+        var voiceNote: VoiceNoteTranscript? = null
 
         val kind: TimelineItem.Kind = when (event.type) {
             JournalEventType.READ_MARKER, JournalEventType.EDIT,
@@ -306,7 +307,7 @@ object JournalTimelineMapper {
                         // The bridge sends `content_type`; `mime` is the
                         // attachment-record spelling, taken as a fallback.
                         mime = payload.stringOrNull("content_type") ?: payload.stringOrNull("mime"),
-                    )
+                    ).also { voiceNote = voiceNoteTranscript(payload, isOwn = event.sender == ownSender) }
                 }
             }
 
@@ -330,7 +331,22 @@ object JournalTimelineMapper {
             isOwn = event.sender == ownSender,
             sendState = TimelineSendState.Sent,
             inReplyToEventID = inReplyTo,
+            voiceNote = voiceNote,
         )
+    }
+
+    /// A voice note is audio the user sent from the composer's recorder: an
+    /// audio file of their own that was not picked as a file (`as_file`),
+    /// which the bridge transcribes for the agent. Its words start unknown
+    /// ([chat.matron.android.viewmodels.VoiceNoteFold] and the journal fill
+    /// them in), except once the journal has deleted the audio: it keeps its
+    /// own transcript on the event then (`transcript`).
+    fun voiceNoteTranscript(payload: JsonObject, isOwn: Boolean): VoiceNoteTranscript? {
+        if (!isOwn) return null
+        if (payload.stringOrNull("content_type")?.lowercase()?.startsWith("audio/") != true) return null
+        if (payload.boolOrNull("as_file") == true) return null
+        val words = payload.stringOrNull("transcript")?.trim()
+        return if (!words.isNullOrEmpty()) VoiceNoteTranscript.Words(words) else VoiceNoteTranscript.None
     }
 
     fun toolCallEvent(payload: JsonObject, ts: Instant, now: Instant = Instant.now()): ToolCallEvent {

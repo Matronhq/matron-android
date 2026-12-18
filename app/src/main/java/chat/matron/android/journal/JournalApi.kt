@@ -764,6 +764,53 @@ class JournalApi(
         return data
     }
 
+    /// Where the journal is with a voice note's words
+    /// (`GET /media/:id/transcript`), waiting up to [waitSeconds] (0…30)
+    /// while it is still transcribing. A journal that predates the route
+    /// (404), or its own `none`/`failed`, reads as
+    /// [MediaTranscriptStatus.Unavailable]; any other refusal, or a body that
+    /// is not the route's JSON, as [MediaTranscriptStatus.NoAnswer]. A
+    /// transport failure throws.
+    suspend fun mediaTranscriptStatus(blobRef: String, waitSeconds: Int): MediaTranscriptStatus {
+        val wait = waitSeconds.coerceIn(0, 30)
+        // The journal holds the request open for up to `wait` seconds: the
+        // shared client's read timeout would cut a long poll short.
+        val pollClient = if (wait == 0) client else client.newBuilder()
+            .readTimeout((wait + 15).toLong(), java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+        val (status, data) = raw(
+            path = "/media/${pathSegment(blobRef)}/transcript",
+            method = "GET",
+            query = listOf("wait" to wait.toString()),
+            callClient = pollClient,
+        )
+        if (status == 404) return MediaTranscriptStatus.Unavailable
+        if (status != 200) return MediaTranscriptStatus.NoAnswer
+        val obj = parseJsonObjectOrNull(String(data, Charsets.UTF_8)) ?: return MediaTranscriptStatus.NoAnswer
+        return when (obj.stringOrNull("status")) {
+            "done" -> obj.stringOrNull("transcript")?.trim()?.takeIf { it.isNotEmpty() }
+                ?.let { MediaTranscriptStatus.Done(it) } ?: MediaTranscriptStatus.Unavailable
+            "pending" -> MediaTranscriptStatus.Pending
+            "none", "failed" -> MediaTranscriptStatus.Unavailable
+            // No status, or one this app does not know: not the route's
+            // answer, so worth asking again.
+            else -> MediaTranscriptStatus.NoAnswer
+        }
+    }
+
+    /// Where the journal is with a voice note's words.
+    sealed interface MediaTranscriptStatus {
+        /// Transcribed, with words.
+        data class Done(val words: String) : MediaTranscriptStatus
+        data object Pending : MediaTranscriptStatus
+        /// Anything else: transcription off (`none`), `failed`, a `done`
+        /// with no words, or a journal that predates the route.
+        data object Unavailable : MediaTranscriptStatus
+        /// The journal did not answer the question (a server error, say):
+        /// worth asking again later.
+        data object NoAnswer : MediaTranscriptStatus
+    }
+
     /// Uploads raw media bytes and returns the server's `media_id`, which
     /// callers pass back as the `blob_ref` on a subsequent media `send`.
     ///
@@ -1727,6 +1774,9 @@ class JournalApi(
         rawBody: ByteArray? = null,
         rawContentType: String? = null,
         headers: Map<String, String> = emptyMap(),
+        /// A client of the caller's own (a long poll's longer read timeout);
+        /// the shared one otherwise.
+        callClient: OkHttpClient = client,
     ): Pair<Int, ByteArray> {
         val builder = Request.Builder().url(buildUrl(path, query))
         val sentToken = if (authenticated) token else null
@@ -1749,7 +1799,7 @@ class JournalApi(
             else -> null
         }
         builder.method(method, body)
-        return execute(client.newCall(builder.build()), sentToken)
+        return execute(callClient.newCall(builder.build()), sentToken)
     }
 
     /// Runs [call]. [sentWith]: the token the request carried, if any; its
@@ -1785,10 +1835,14 @@ class JournalApi(
                 }
 
                 override fun onResponse(call: Call, response: Response) {
-                    response.use {
-                        val bytes = it.body?.bytes() ?: ByteArray(0)
-                        cont.resumeWith(Result.success(it.code to bytes))
+                    // A body that breaks off mid-read is a transport failure:
+                    // OkHttp calls neither callback again, so settle it here.
+                    val result = try {
+                        response.use { Result.success(it.code to (it.body?.bytes() ?: ByteArray(0))) }
+                    } catch (e: IOException) {
+                        Result.failure(JournalApiError.Transport(e.message ?: "transport error"))
                     }
+                    cont.resumeWith(result)
                 }
             })
         }
