@@ -1,7 +1,8 @@
 package chat.matron.android.designsystem
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -53,6 +54,7 @@ import java.util.Locale
 /// "Voice note" (the recorder's file name says nothing) with a waveform
 /// glyph, and [belowChip] (the note's words) sits between the chip and the
 /// caption typed with it.
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun AttachmentFile(
     filename: String,
@@ -71,7 +73,15 @@ fun AttachmentFile(
             Modifier
                 .clip(RoundedCornerShape(8.dp))
                 .background(MatronThemeColors.current.codeBg)
-                .then(if (onTap != null && !isExpired) Modifier.clickable { onTap() } else Modifier)
+                // The chip takes the press, so it passes a long-press on to
+                // the bubble's Copy menu, if the bubble has one.
+                .then(
+                    if (onTap != null && !isExpired) {
+                        Modifier.combinedClickable(onClick = onTap, onLongClick = LocalBubbleLongPress.current)
+                    } else {
+                        Modifier
+                    },
+                )
                 .padding(8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),

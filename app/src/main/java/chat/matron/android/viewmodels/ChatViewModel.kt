@@ -48,6 +48,7 @@ import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -1119,6 +1120,9 @@ class ChatViewModel(
     /// Notes being asked about now. A handful at a time: opening an old
     /// conversation full of voice notes must not fire a request for each.
     private var voiceLookupsInFlight = 0
+    /// The lookups and retry timers running now, cancelled when the chat
+    /// stops: they run on the session's [scope], which outlives the chat.
+    private val voiceLookupJobs = mutableSetOf<Job>()
 
     /// The clock [voiceNoteTranscript] judges a note's age by; tests pin it.
     internal var now: () -> Instant = Instant::now
@@ -1160,7 +1164,7 @@ class ChatViewModel(
         if (voiceLookups[url] != null || voiceLookupsInFlight >= MAX_VOICE_LOOKUPS_IN_FLIGHT) return
         voiceLookups[url] = VoiceLookup.Asking
         voiceLookupsInFlight++
-        scope.launch {
+        trackVoiceLookupJob {
             var answer: VoiceLookup = VoiceLookup.Nothing
             try {
                 var wait = 0
@@ -1197,12 +1201,31 @@ class ChatViewModel(
     }
 
     /// A lookup that got no answer is not an answer: after a while it is
-    /// forgotten, and the next redraw that wants the note's words asks again.
+    /// forgotten and the rows are redrawn, which asks again.
     private fun forgetUnansweredLookup(url: String) {
-        scope.launch {
+        trackVoiceLookupJob {
             delay(VOICE_LOOKUP_RETRY_AFTER.toMillis())
-            if (voiceLookups[url] == VoiceLookup.Unanswered) voiceLookups.remove(url)
+            if (voiceLookups[url] == VoiceLookup.Unanswered) {
+                voiceLookups.remove(url)
+                applyDerivedRecompute()
+            }
         }
+    }
+
+    private fun trackVoiceLookupJob(block: suspend CoroutineScope.() -> Unit) {
+        val job = scope.launch(start = CoroutineStart.LAZY, block = block)
+        voiceLookupJobs.add(job)
+        job.invokeOnCompletion { voiceLookupJobs.remove(job) }
+        job.start()
+    }
+
+    /// Stops asking about voice notes when the chat stops. Answers already
+    /// in are kept; a cancelled lookup forgets itself, and an unanswered one
+    /// is forgotten here, so a reopen asks again.
+    private fun stopVoiceLookups() {
+        voiceLookupJobs.toList().forEach { it.cancel() }
+        voiceLookupJobs.clear()
+        voiceLookups.values.removeAll { it == VoiceLookup.Unanswered }
     }
 
     /// Rebuilds [windowedRows] from [rows] and the window size, re-synthesizing a
@@ -1627,6 +1650,7 @@ class ChatViewModel(
     }
 
     fun stop() {
+        stopVoiceLookups()
         observationTask?.cancel()
         observationTask = null
         statusTask?.cancel()

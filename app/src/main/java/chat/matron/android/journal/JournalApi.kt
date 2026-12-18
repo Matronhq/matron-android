@@ -791,7 +791,10 @@ class JournalApi(
             "done" -> obj.stringOrNull("transcript")?.trim()?.takeIf { it.isNotEmpty() }
                 ?.let { MediaTranscriptStatus.Done(it) } ?: MediaTranscriptStatus.Unavailable
             "pending" -> MediaTranscriptStatus.Pending
-            else -> MediaTranscriptStatus.Unavailable
+            "none", "failed" -> MediaTranscriptStatus.Unavailable
+            // No status, or one this app does not know: not the route's
+            // answer, so worth asking again.
+            else -> MediaTranscriptStatus.NoAnswer
         }
     }
 
@@ -1832,10 +1835,14 @@ class JournalApi(
                 }
 
                 override fun onResponse(call: Call, response: Response) {
-                    response.use {
-                        val bytes = it.body?.bytes() ?: ByteArray(0)
-                        cont.resumeWith(Result.success(it.code to bytes))
+                    // A body that breaks off mid-read is a transport failure:
+                    // OkHttp calls neither callback again, so settle it here.
+                    val result = try {
+                        response.use { Result.success(it.code to (it.body?.bytes() ?: ByteArray(0))) }
+                    } catch (e: IOException) {
+                        Result.failure(JournalApiError.Transport(e.message ?: "transport error"))
                     }
+                    cont.resumeWith(result)
                 }
             })
         }

@@ -184,6 +184,49 @@ class ChatVoiceNoteTimelineTest {
         assertEquals(VoiceNoteTranscript.Words("got it"), vm.messages().single().voiceNote)
     }
 
+    @Test fun aLookupWithNoAnswerIsAskedAgainWithoutARedraw() = runTest {
+        // A quiet chat: nothing else redraws the rows, and the note is still
+        // asked again once the wait is over.
+        val media = ScriptedMedia()
+        val (vm) = startVM(listOf(note(1)), media)
+        media.answers.send(VoiceTranscriptAnswer.NoAnswer)
+        runCurrent()
+        assertEquals(1, media.asked.size)
+        advanceTimeBy(ChatViewModel.VOICE_LOOKUP_RETRY_AFTER.toMillis() + 1)
+        runCurrent()
+        assertEquals(2, media.asked.size)
+        media.answers.send(VoiceTranscriptAnswer.Words("got it"))
+        runCurrent()
+        assertEquals(VoiceNoteTranscript.Words("got it"), vm.messages().single().voiceNote)
+    }
+
+    @Test fun leavingTheChatStopsTheLookupAndAReopenAsksAgain() = runTest {
+        val media = ScriptedMedia()
+        val (vm) = startVM(listOf(note(1)), media)
+        assertEquals(1, media.asked.size)
+        vm.stop()
+        runCurrent()
+        vm.start()
+        runCurrent()
+        assertEquals(2, media.asked.size)
+        media.answers.send(VoiceTranscriptAnswer.Words("got it"))
+        runCurrent()
+        assertEquals(VoiceNoteTranscript.Words("got it"), vm.messages().single().voiceNote)
+    }
+
+    @Test fun leavingTheChatForgetsAnUnansweredLookup() = runTest {
+        val media = ScriptedMedia()
+        val (vm) = startVM(listOf(note(1)), media)
+        media.answers.send(VoiceTranscriptAnswer.NoAnswer)
+        runCurrent()
+        vm.stop()
+        runCurrent()
+        // The retry timer went with the chat; a reopen asks straight away.
+        vm.start()
+        runCurrent()
+        assertEquals(2, media.asked.size)
+    }
+
     @Test fun theJournalsNoneSettlesTheLookup() = runTest {
         val media = ScriptedMedia()
         val (_, snapshots) = startVM(listOf(note(1)), media)

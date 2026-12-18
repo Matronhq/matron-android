@@ -3,6 +3,7 @@ package chat.matron.android.journal
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -267,6 +268,33 @@ class JournalApiTest {
         server.takeRequest(); server.takeRequest()
         // The wait is capped at the journal's 30 seconds.
         assertEquals("/media/b1/transcript?wait=30", server.takeRequest().path)
+    }
+
+    @Test
+    fun mediaTranscriptStatusWithNoKnownStatusIsNoAnswer() = runBlocking {
+        server.enqueue(json(200, """{"status":"none"}"""))
+        server.enqueue(json(200, "{}"))
+        server.enqueue(json(200, """{"status":"later"}"""))
+        val api = api(token = "t")
+        assertEquals(JournalApi.MediaTranscriptStatus.Unavailable, api.mediaTranscriptStatus("b1", 0))
+        // Not the route's answer: worth asking again.
+        assertEquals(JournalApi.MediaTranscriptStatus.NoAnswer, api.mediaTranscriptStatus("b1", 0))
+        assertEquals(JournalApi.MediaTranscriptStatus.NoAnswer, api.mediaTranscriptStatus("b1", 0))
+    }
+
+    @Test
+    fun aBodyThatBreaksOffMidReadIsATransportFailure() = runBlocking {
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .setHeader("Content-Type", "application/octet-stream")
+                .setBody("x".repeat(64 * 1024))
+                .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY),
+        )
+        try {
+            api(token = "t").mediaData("b1"); fail("expected throw")
+        } catch (e: JournalApiError) {
+            assertTrue(e is JournalApiError.Transport)
+        }
     }
 
     @Test

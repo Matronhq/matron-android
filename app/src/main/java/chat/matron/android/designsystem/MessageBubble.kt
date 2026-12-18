@@ -10,6 +10,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -95,10 +96,12 @@ fun MessageBubble(
                 verticalAlignment = Alignment.Bottom,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (keepTimestampRoom && timestamp != null) {
-                    Box(Modifier.weight(1f, fill = false)) { content() }
-                } else {
-                    content()
+                CompositionLocalProvider(LocalBubbleLongPress provides copy.openFromChild) {
+                    if (keepTimestampRoom && timestamp != null) {
+                        Box(Modifier.weight(1f, fill = false)) { content() }
+                    } else {
+                        content()
+                    }
                 }
                 if (timestamp != null) {
                     Text(
