@@ -33,6 +33,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,12 +73,14 @@ import kotlin.math.abs
 /// [onRemove] is set when the gallery is the pictures waiting in the composer
 /// rather than sent ones: Remove then stands where Download would be (there
 /// is nothing to download of a file that is still on the phone), hands back
-/// the shown entry and closes the viewer.
+/// the shown entry and closes the viewer. [onShow] is told which entry is on
+/// screen, at open and after every step.
 @Composable
 fun AttachmentFullscreenViewer(
     gallery: ImageGallery,
     onDismiss: () -> Unit,
     onRemove: ((ImageGallery.Entry) -> Unit)? = null,
+    onShow: ((ImageGallery.Entry) -> Unit)? = null,
 ) {
     Dialog(
         onDismissRequest = onDismiss,
@@ -105,6 +108,8 @@ fun AttachmentFullscreenViewer(
         }
         val entries = gallery.entries
         val count = entries.size
+        val currentOnShow by rememberUpdatedState(onShow)
+        LaunchedEffect(gallery, index) { currentOnShow?.invoke(entries[index]) }
 
         LaunchedEffect(gallery, index) {
             val keep = ImageGalleryNavigation.retainedIndices(index, count, RETAIN_RADIUS)

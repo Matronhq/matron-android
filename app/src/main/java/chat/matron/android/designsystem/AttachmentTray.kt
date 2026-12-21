@@ -22,6 +22,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,17 +55,28 @@ fun AttachmentTray(
 ) {
     if (attachments.isEmpty()) return
 
-    // The picture open full size, by attachment id. Not saved across a
-    // rotation: the tray is still there to tap again.
+    // The picture on screen in the viewer, by attachment id: the tapped one,
+    // then whichever the user has swiped to. Not saved across a rotation: the
+    // tray is still there to tap again.
     var previewId by remember { mutableStateOf<String?>(null) }
     val pictureIds = attachments.filter { it.isImage }.map { it.id }
-    val gallery = remember(previewId, pictureIds) { StagedImagePreview.gallery(attachments, previewId) }
+    // Rebuilt when the viewer opens and when the tray's pictures change, not
+    // on a swipe, so stepping keeps the viewer's own state. A rebuild starts
+    // on the picture on screen, so it stays put when another picture leaves
+    // or arrives.
+    val gallery = remember(previewId != null, pictureIds) { StagedImagePreview.gallery(attachments, previewId) }
     if (gallery != null) {
         AttachmentFullscreenViewer(
             gallery = gallery,
             onDismiss = { previewId = null },
             onRemove = { entry -> onRemove(entry.id) },
+            onShow = { entry -> previewId = entry.id },
         )
+    } else if (previewId != null) {
+        // The picture on screen has left the tray (sent, or removed): the
+        // viewer has closed with it. Forget it, so the viewer can't open by
+        // itself if a failed send puts that picture back.
+        SideEffect { previewId = null }
     }
 
     Row(
