@@ -9,7 +9,9 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.runtime.rememberCoroutineScope
@@ -31,6 +33,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,8 +69,19 @@ import kotlin.math.abs
 /// A Download button beside it saves the shown image's original bytes
 /// through the system save picker ([ImageDownload]), as the web viewer's
 /// header Download does; it is hidden while there is nothing to save.
+///
+/// [onRemove] is set when the gallery is the pictures waiting in the composer
+/// rather than sent ones: Remove then stands where Download would be (there
+/// is nothing to download of a file that is still on the phone), hands back
+/// the shown entry and closes the viewer. [onShow] is told which entry is on
+/// screen, at open and after every step.
 @Composable
-fun AttachmentFullscreenViewer(gallery: ImageGallery, onDismiss: () -> Unit) {
+fun AttachmentFullscreenViewer(
+    gallery: ImageGallery,
+    onDismiss: () -> Unit,
+    onRemove: ((ImageGallery.Entry) -> Unit)? = null,
+    onShow: ((ImageGallery.Entry) -> Unit)? = null,
+) {
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -94,6 +108,8 @@ fun AttachmentFullscreenViewer(gallery: ImageGallery, onDismiss: () -> Unit) {
         }
         val entries = gallery.entries
         val count = entries.size
+        val currentOnShow by rememberUpdatedState(onShow)
+        LaunchedEffect(gallery, index) { currentOnShow?.invoke(entries[index]) }
 
         LaunchedEffect(gallery, index) {
             val keep = ImageGalleryNavigation.retainedIndices(index, count, RETAIN_RADIUS)
@@ -254,32 +270,39 @@ fun AttachmentFullscreenViewer(gallery: ImageGallery, onDismiss: () -> Unit) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                // Nothing to save for an expired, failed or still-loading image.
-                if (model != null && !entry.expired) {
-                    OutlinedButton(
-                        onClick = ::download,
-                        enabled = !saving,
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.5f)),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = Color.Black.copy(alpha = 0.4f),
-                            contentColor = Color.White,
-                            disabledContentColor = Color.White.copy(alpha = 0.5f),
-                        ),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                    ) {
-                        Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Text(
-                            if (saving) "Saving…" else "Download",
-                            style = MaterialTheme.typography.labelLarge,
-                            modifier = Modifier.padding(start = 6.dp),
-                        )
+                if (onRemove != null) {
+                    ViewerButton(Icons.Filled.Delete, "Remove", enabled = true) {
+                        onRemove(entry)
+                        onDismiss()
                     }
+                } else if (model != null && !entry.expired) {
+                    // Nothing to save for an expired, failed or still-loading image.
+                    ViewerButton(Icons.Filled.Download, if (saving) "Saving…" else "Download", enabled = !saving, ::download)
                 }
                 IconButton(onClick = onDismiss) {
                     Icon(Icons.Filled.Cancel, contentDescription = "Close image preview", tint = Color.White)
                 }
             }
         }
+    }
+}
+
+/// A labelled control in the viewer's top row, legible over any picture.
+@Composable
+private fun ViewerButton(icon: ImageVector, label: String, enabled: Boolean, onClick: () -> Unit) {
+    OutlinedButton(
+        onClick = onClick,
+        enabled = enabled,
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.5f)),
+        colors = ButtonDefaults.outlinedButtonColors(
+            containerColor = Color.Black.copy(alpha = 0.4f),
+            contentColor = Color.White,
+            disabledContentColor = Color.White.copy(alpha = 0.5f),
+        ),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+    ) {
+        Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp))
+        Text(label, style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(start = 6.dp))
     }
 }
 
