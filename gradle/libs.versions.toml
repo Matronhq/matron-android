@@ -26,7 +26,7 @@ mockWebServer = "5.4.0"
 zxing = "3.5.3"
 playServicesCodeScanner = "16.1.0"
 workManager = "2.10.1"
-firebaseBom = "34.19.0"
+firebaseBom = "35.3.0"
 tink = "1.8.0"
 
 [libraries]
