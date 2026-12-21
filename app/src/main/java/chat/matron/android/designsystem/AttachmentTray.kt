@@ -1,6 +1,7 @@
 package chat.matron.android.designsystem
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,11 +22,16 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -48,6 +54,19 @@ fun AttachmentTray(
 ) {
     if (attachments.isEmpty()) return
 
+    // The picture open full size, by attachment id. Not saved across a
+    // rotation: the tray is still there to tap again.
+    var previewId by remember { mutableStateOf<String?>(null) }
+    val pictureIds = attachments.filter { it.isImage }.map { it.id }
+    val gallery = remember(previewId, pictureIds) { StagedImagePreview.gallery(attachments, previewId) }
+    if (gallery != null) {
+        AttachmentFullscreenViewer(
+            gallery = gallery,
+            onDismiss = { previewId = null },
+            onRemove = { entry -> onRemove(entry.id) },
+        )
+    }
+
     Row(
         modifier
             .height(CHIP_SIDE + 16.dp)
@@ -56,28 +75,42 @@ fun AttachmentTray(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         attachments.forEach { attachment ->
-            StagedAttachmentChip(attachment) { onRemove(attachment.id) }
+            StagedAttachmentChip(
+                attachment,
+                onPreview = { previewId = attachment.id },
+                onRemove = { onRemove(attachment.id) },
+            )
         }
     }
 }
 
 /// One staged attachment: an image preview, or a labelled chip for anything
-/// else, with a remove button hanging over the top-trailing corner.
+/// else, with a remove button hanging over the top-trailing corner. The
+/// preview is too small to tell one screenshot from another, so tapping a
+/// picture opens it full size ([onPreview]); a file chip does nothing.
 @Composable
-private fun StagedAttachmentChip(attachment: StagedAttachment, onRemove: () -> Unit) {
+private fun StagedAttachmentChip(attachment: StagedAttachment, onPreview: () -> Unit, onRemove: () -> Unit) {
     val label = "${if (attachment.isImage) "Image" else "File"} attachment, " +
         "${attachment.filename}, ${attachment.formattedSize}"
 
-    Box(
-        Modifier
-            .padding(top = 6.dp, end = 6.dp)
-            .semantics(mergeDescendants = true) { contentDescription = label },
-    ) {
+    Box(Modifier.padding(top = 6.dp, end = 6.dp)) {
         Box(
             Modifier
                 .height(CHIP_SIDE)
                 .clip(RoundedCornerShape(8.dp))
-                .background(MatronThemeColors.current.codeBg),
+                .background(MatronThemeColors.current.codeBg)
+                .semantics(mergeDescendants = true) { contentDescription = label }
+                // The tap is on the preview, a sibling of the remove button
+                // rather than its parent: that button's touch area is wider
+                // than its glyph and reaches over the picture, and a tap that
+                // lands on the picture itself must open it, not remove it.
+                .then(
+                    if (attachment.isImage) {
+                        Modifier.clickable(onClickLabel = "preview", role = Role.Button, onClick = onPreview)
+                    } else {
+                        Modifier
+                    },
+                ),
             contentAlignment = Alignment.Center,
         ) {
             if (attachment.isImage) {
