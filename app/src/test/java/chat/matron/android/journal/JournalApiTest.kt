@@ -42,7 +42,9 @@ class JournalApiTest {
         val login = api.login("alice", "pw", "mac")
         assertEquals("aabb", login.token)
         assertEquals(12L, login.deviceID)
-        server.takeRequest() // login
+        val body = server.takeRequest().body.readUtf8() // login
+        assertTrue(body.contains(""""device_name":"mac""""))
+        assertTrue(body.contains(""""platform":"android""""))
         api.snapshot()
         assertEquals("Bearer aabb", server.takeRequest().getHeader("Authorization"))
     }
@@ -587,6 +589,7 @@ class JournalApiTest {
         val body = request.body.readUtf8()
         assertTrue(body.contains(""""link_code":"KTNM-3VQ8""""))
         assertTrue(body.contains(""""device_name":"Matron Android""""))
+        assertTrue(body.contains(""""platform":"android""""))
     }
 
     @Test
