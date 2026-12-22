@@ -466,11 +466,16 @@ class JournalApi(
             return "$scheme://${baseUrl.host}$portPart$basePath/ws"
         }
 
+    /// `POST /login`. `platform` tells the journal this sign-in is the
+    /// Android app; it keeps the value with the device and never changes it,
+    /// so it is sent here and on `link/claim` only, not with a two-factor
+    /// code. A journal that predates the field ignores it.
     suspend fun login(username: String, password: String, deviceName: String): LoginResponse {
         val body = buildJsonObject {
             put("username", username)
             put("password", password)
             put("device_name", deviceName)
+            put("platform", PLATFORM)
         }
         val obj = request(path = "/login", method = "POST", jsonBody = body, authenticated = false)
         val token = obj.stringOrNull("token")
@@ -1180,6 +1185,7 @@ class JournalApi(
             jsonBody = buildJsonObject {
                 put("link_code", code)
                 put("device_name", deviceName)
+                put("platform", PLATFORM)
             })
         val token = obj.stringOrNull("claim_token")
         val expiresIn = obj.intOrNull("expires_in")
@@ -1848,6 +1854,11 @@ class JournalApi(
         }
 
     companion object {
+        /// What this app says it is when it signs in (`POST /login`,
+        /// `POST /link/claim`). The journal uses it to tell an app, whose
+        /// approval key lives in secure hardware, from a browser session.
+        const val PLATFORM = "android"
+
         /// The body of `POST /items/:id/comments`. A multi-select answer
         /// carries `selected` and never `action` (the journal refuses both
         /// together); an empty [selected] is no answer and is left out.
