@@ -492,25 +492,32 @@ class ApprovalCenter(
         refresh()
     }
 
+    /// A request to move a passkey, as it may be shown and approved: only
+    /// for a key the account lists as a live passkey, and under that key's
+    /// own name and origin, never the request's. Null otherwise.
+    fun attachRequestAsListed(request: ApprovalKeyAttachRequestDTO): ApprovalKeyAttachRequestDTO? {
+        val listed = _state.value?.key(request.keyID)?.takeIf { it.isPasskey && it.isLive } ?: return null
+        return request.copy(name = listed.name, origin = listed.origin)
+    }
+
     /// Lets a passkey move to the browser sign-in that asked for it. A
     /// passkey can't move itself: its own signature proves the authenticator
     /// was there, not what the person saw. Signed only when the published
     /// subject is exactly "attach this key to that device", for a key the
-    /// account lists as a live passkey.
+    /// account lists as a live passkey; the sheet names that key as the
+    /// account's list does.
     suspend fun approveAttach(request: ApprovalKeyAttachRequestDTO) {
-        val listed = _state.value?.key(request.keyID)
+        val listed = attachRequestAsListed(request)
         val subject = ApprovalSubjects.passkeyAttach(request.subject, request.keyID, request.device.id)
-        if (listed == null || !listed.isPasskey || !listed.isLive || subject == null) {
-            throw ApprovalError.SubjectMismatch(UNREADABLE_REQUEST)
-        }
+        if (listed == null || subject == null) throw ApprovalError.SubjectMismatch(UNREADABLE_REQUEST)
         val approval = sign(
             ApprovalRequest(
                 kind = ApprovalStatement.Kind.Account, subject = subject,
-                headline = "Use the passkey ${request.name} in a new sign-in",
+                headline = "Use the passkey ${listed.name} in a new sign-in",
                 detail = listOfNotNull(
                     "Asked from ${request.device.line()}.",
-                    request.origin?.let { "For $it" },
-                    "Passkey fingerprint ${request.fingerprint}. Approve only if you just signed in there yourself.",
+                    listed.origin?.let { "For $it" },
+                    "Passkey fingerprint ${listed.fingerprint}. Approve only if you just signed in there yourself.",
                 ).joinToString("\n"),
             ),
         ) ?: throw ApprovalError.NoKeyOnThisDevice

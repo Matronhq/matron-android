@@ -181,9 +181,26 @@ class ApprovalKeysScreenModelTest {
             "ar_1", passkeyID, "Work laptop", "https://chat.example", device = browser,
             subject = mapOf("op" to "attach_key", "key_id" to passkeyID, "device" to "21"),
         )
+        // One for an app key, and one whose labels differ from the key's.
+        journal.attachRequests += ApprovalKeyAttachRequestDTO(
+            "ar_2", journal.keys.first().keyID, "Pixel", device = browser, subject = null,
+        )
         model.load()
         assertEquals(listOf("ar_1"), model.attachRequests.map { it.id })
         assertTrue(model.needsAttention)
+        journal.attachRequests[0] = journal.attachRequests[0].copy(name = "Other", origin = "https://other.example")
+        model.load()
+        assertEquals("Work laptop" to "https://chat.example", model.attachRequests.single().let { it.name to it.origin })
+    }
+
+    @Test
+    fun aPasskeyIsNoOtherDeviceThatCouldAddAKey() = runTest {
+        journal.keys += passkey()
+        model.load()
+        assertFalse(ApprovalKeySetUpPrompt.otherLiveKey(center))
+        journal.keys += ApprovalKeyDTO("ab".repeat(32), "", "Tablet", 99)
+        model.load()
+        assertTrue(ApprovalKeySetUpPrompt.otherLiveKey(center))
     }
 
     @Test

@@ -163,9 +163,11 @@ class ApprovalKeysScreenModel(
         // to approve.
         get() = (center.state.value?.requests ?: emptyList()).filter { it.keyID != center.deviceKeyID.value }
 
-    /// Browsers waiting for one of the account's passkeys to move to them.
+    /// Browsers waiting for one of the account's passkeys to move to them,
+    /// each under the name and origin the account lists for that passkey.
+    /// One for a key that is not a live passkey of the account is not shown.
     val attachRequests: List<ApprovalKeyAttachRequestDTO>
-        get() = center.state.value?.attachRequests ?: emptyList()
+        get() = (center.state.value?.attachRequests ?: emptyList()).mapNotNull(center::attachRequestAsListed)
 
     /// "Asked from Chrome · Web browser · signed in 22 Dec 2026, 10:02".
     fun deviceLine(device: ApprovalKeyDevice?): String? = device?.let { "Asked from " + it.line(dateTimeFormatter) }

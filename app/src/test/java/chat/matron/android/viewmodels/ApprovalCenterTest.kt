@@ -498,6 +498,24 @@ class ApprovalCenterTest {
     }
 
     @Test
+    fun aMoveIsShownUnderTheNameAndOriginTheAccountLists() = runTest {
+        val center = center()
+        enrolled(center)
+        journal.keys += passkey(device = null)
+        // The request's own labels say another passkey; the key it names is
+        // the one that would move.
+        journal.attachRequests += ApprovalKeyAttachRequestDTO(
+            "ar_1", passkeyID, "Home desktop", "https://other.example", device = browser,
+            subject = mapOf("op" to "attach_key", "key_id" to passkeyID, "device" to "21"),
+        )
+        center.refresh()
+        val shown = confirming(center) { center.approveAttach(center.state.value!!.attachRequests.single()) }
+        assertEquals("Use the passkey Work laptop in a new sign-in", shown.headline)
+        assertTrue(shown.detail, shown.detail!!.contains("For https://chat.example"))
+        assertTrue(shown.detail, !shown.detail!!.contains("other.example"))
+    }
+
+    @Test
     fun aMoveForAnotherDeviceOpOrKindOfKeyIsRefused() = runTest {
         val center = center()
         val mine = enrolled(center)
