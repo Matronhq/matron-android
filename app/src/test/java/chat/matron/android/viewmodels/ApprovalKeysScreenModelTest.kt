@@ -1,6 +1,9 @@
 package chat.matron.android.viewmodels
 
+import chat.matron.android.journal.approvals.ApprovalKeyAttachRequestDTO
 import chat.matron.android.journal.approvals.ApprovalKeyDTO
+import chat.matron.android.journal.approvals.ApprovalKeyDevice
+import chat.matron.android.journal.approvals.ApprovalKeyKind
 import chat.matron.android.journal.approvals.ApprovalKeyRequestDTO
 import chat.matron.android.platform.ApprovalKeyStore
 import chat.matron.android.platform.SoftwareKeyProvider
@@ -103,5 +106,103 @@ class ApprovalKeysScreenModelTest {
     fun fingerprintsAreSplitInTwo() {
         assertEquals("7734 f909", ApprovalKeysScreenModel.grouped("7734f909"))
         assertEquals("abc", ApprovalKeysScreenModel.grouped("abc"))
+    }
+
+    // MARK: Passkeys
+
+    private val passkeyID = "ef".repeat(32)
+    private val browser = ApprovalKeyDevice(21, "Chrome", "web", Instant.parse("2026-12-22T10:02:00Z"))
+    private fun passkey(synced: Boolean = true, suspended: Boolean = false, device: Long? = 21) = ApprovalKeyDTO(
+        passkeyID, name = "Work laptop", deviceID = device, enrolledVia = ApprovalKeyDTO.EnrolledVia.DEVICE,
+        createdAt = Instant.parse("2026-12-20T09:00:00Z"), kind = ApprovalKeyKind.PASSKEY,
+        origin = "https://chat.example", rpID = "chat.example", synced = synced,
+        suspendedAt = if (suspended) Instant.parse("2026-12-22T09:00:00Z") else null,
+    )
+
+    /// This device with a key of its own.
+    private suspend fun ready() {
+        model.load()
+        center.enrol("secret", "123456")
+    }
+
+    @Test
+    fun passkeysAreListedApartAsALowerKind() = runTest {
+        ready()
+        journal.keys += passkey()
+        journal.keys += ApprovalKeyDTO("9b".repeat(32), name = "Later", deviceID = null, kind = ApprovalKeyKind("later"))
+        model.load()
+        assertEquals(listOf("Pixel"), model.rows.map { it.key.name })
+        assertEquals(listOf("Work laptop", "Later"), model.passkeyRows.map { it.key.name })
+        val row = model.passkeyRows.first()
+        assertEquals("Passkey for https://chat.example · synced passkey · 20 Dec 2026", row.detail)
+        assertNull(row.state)
+        assertFalse(row.isSuspended)
+        assertFalse(model.needsAttention)
+    }
+
+    @Test
+    fun aPasskeySaysWhereItLivesAndWhetherItIsAttached() = runTest {
+        ready()
+        journal.keys += passkey(synced = false, device = null)
+        model.load()
+        val row = model.passkeyRows.single()
+        assertEquals("Passkey for https://chat.example · this device only · 20 Dec 2026", row.detail)
+        assertEquals("Not attached to a browser sign-in", row.state)
+        assertEquals("Passkey for an unknown origin · unknown storage", model.passkeyLine(null, null))
+    }
+
+    @Test
+    fun aSuspendedPasskeyAsksForAttentionAndCanBeKept() = runTest {
+        ready()
+        journal.keys += passkey(suspended = true)
+        model.load()
+        val row = model.passkeyRows.single()
+        assertTrue(row.isSuspended)
+        assertEquals(ApprovalKeysScreenModel.SUSPENDED_NOTE, row.state)
+        assertTrue(model.needsAttention)
+    }
+
+    @Test
+    fun aRequestShowsTheAskingDevice() = runTest {
+        assertEquals("Asked from Chrome · Web browser · signed in 22 Dec 2026, 10:02", model.deviceLine(browser))
+        assertEquals(
+            "Asked from Unnamed device · Unknown platform",
+            model.deviceLine(ApprovalKeyDevice(4, "", null, null)),
+        )
+        assertNull(model.deviceLine(null))
+    }
+
+    @Test
+    fun aPasskeyWaitingToMoveAsksForAttention() = runTest {
+        ready()
+        journal.keys += passkey(device = null)
+        assertFalse(model.needsAttention)
+        journal.attachRequests += ApprovalKeyAttachRequestDTO(
+            "ar_1", passkeyID, "Work laptop", "https://chat.example", device = browser,
+            subject = mapOf("op" to "attach_key", "key_id" to passkeyID, "device" to "21"),
+        )
+        model.load()
+        assertEquals(listOf("ar_1"), model.attachRequests.map { it.id })
+        assertTrue(model.needsAttention)
+    }
+
+    @Test
+    fun removingTheLastAppKeyListsThePasskeysThatGoWithIt() = runTest {
+        ready()
+        val mine = journal.keys.single()
+        journal.keys[0] = mine.copy(revokesPasskeys = listOf(passkeyID))
+        journal.keys += passkey()
+        model.load()
+        val appKey = model.rows.single().key
+        assertEquals("Remove the approval key Pixel?", model.removalTitle(appKey))
+        assertEquals(
+            "It will no longer approve anything, and can't be added back. Boxes that pin it keep trusting it until " +
+                "their key file is changed.\n\nIt's the last app key on the account, so these passkeys are removed " +
+                "with it: Work laptop (efef efef).",
+            model.removalMessage(appKey),
+        )
+        val pk = model.passkeyRows.single().key
+        assertEquals("Remove the passkey Work laptop?", model.removalTitle(pk))
+        assertEquals("It will no longer approve anything, and can't be added back.", model.removalMessage(pk))
     }
 }
