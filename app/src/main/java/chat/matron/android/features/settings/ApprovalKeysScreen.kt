@@ -226,6 +226,17 @@ fun ApprovalKeysScreen(model: ApprovalKeysScreenModel, onBack: () -> Unit, poll:
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(request.name)
                                 FingerprintText(request.fingerprint)
+                                if (request.isPasskey) {
+                                    Text(model.passkeyLine(request.origin, request.synced),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.testTag("approvalKeys.request.passkey"))
+                                }
+                                model.deviceLine(request.device)?.let {
+                                    Text(it, style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.testTag("approvalKeys.request.device"))
+                                }
                             }
                             Button(
                                 onClick = { scope.launch { model.approve(request) } },
@@ -241,48 +252,57 @@ fun ApprovalKeysScreen(model: ApprovalKeysScreenModel, onBack: () -> Unit, poll:
                 }
             }
 
-            val rows = model.rows(state)
-            if (rows.isNotEmpty()) {
-                SettingsSection("Keys on this account") {
-                    rows.forEach { row ->
+            val attachRequests = model.attachRequests
+            if (attachRequests.isNotEmpty()) {
+                SettingsSection("Passkeys signing in again") {
+                    attachRequests.forEach { request ->
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text(
-                                        row.key.name,
-                                        textDecoration = if (row.isLive) null else TextDecoration.LineThrough,
-                                        color = if (row.isLive) Color.Unspecified else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                    if (row.isThisDevice) {
-                                        Text(
-                                            "This device",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.SemiBold,
-                                            modifier = Modifier
-                                                .background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(50))
-                                                .padding(horizontal = 6.dp, vertical = 2.dp),
-                                        )
-                                    }
-                                }
-                                FingerprintText(row.key.fingerprint)
-                                Text(row.detail, style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                row.state?.let {
+                                Text(request.name)
+                                FingerprintText(request.fingerprint)
+                                model.deviceLine(request.device)?.let {
                                     Text(it, style = MaterialTheme.typography.bodySmall,
-                                        color = if (row.isLive) AttentionOrange else MaterialTheme.colorScheme.onSurfaceVariant)
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                request.origin?.let {
+                                    Text(it, style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
-                            if (row.isLive) {
-                                TextButton(onClick = { removing = row }, enabled = !busy, modifier = Modifier.testTag("approvalKeys.remove")) {
-                                    Text("Remove", color = MaterialTheme.colorScheme.error)
-                                }
-                            }
+                            Button(
+                                onClick = { scope.launch { model.approve(request) } },
+                                enabled = !busy && model.center.canSign,
+                                modifier = Modifier.testTag("approvalKeys.approveAttach"),
+                            ) { Text("Approve…") }
                         }
                     }
+                    Footer(
+                        if (model.center.canSign) {
+                            "A browser that signed in again asks to use its passkey there. Approve only if you just " +
+                                "signed in on that device yourself."
+                        } else {
+                            "Only a device that has a key can approve these."
+                        },
+                    )
+                }
+            }
+
+            val rows = model.rows(state)
+            if (rows.isNotEmpty()) {
+                SettingsSection("Keys on this account") {
+                    rows.forEach { row -> KeyRowView(row, model, busy, onRemove = { removing = row }) }
                     Footer(ApprovalKeysScreenModel.PINNING_NOTE)
+                }
+            }
+
+            val passkeyRows = model.passkeyRows(state)
+            if (passkeyRows.isNotEmpty()) {
+                SettingsSection("Passkeys") {
+                    passkeyRows.forEach { row -> KeyRowView(row, model, busy, onRemove = { removing = row }) }
+                    Footer(ApprovalKeysScreenModel.PASSKEYS_NOTE)
                 }
             }
         }
@@ -291,13 +311,8 @@ fun ApprovalKeysScreen(model: ApprovalKeysScreenModel, onBack: () -> Unit, poll:
     removing?.let { row ->
         AlertDialog(
             onDismissRequest = { removing = null },
-            title = { Text("Remove the approval key ${row.key.name}?") },
-            text = {
-                Text(
-                    "It will no longer approve anything, and can't be added back. Boxes that pin it keep trusting it " +
-                        "until their key file is changed.",
-                )
-            },
+            title = { Text(model.removalTitle(row.key)) },
+            text = { Text(model.removalMessage(row.key), modifier = Modifier.testTag("approvalKeys.removeMessage")) },
             confirmButton = {
                 TextButton(onClick = {
                     removing = null
@@ -309,6 +324,57 @@ fun ApprovalKeysScreen(model: ApprovalKeysScreenModel, onBack: () -> Unit, poll:
     }
 
     form?.let { ApprovalKeyPasswordForm(model, it) }
+}
+
+/// One key of the account: its name, fingerprint, how it was added and
+/// where it stands, with Remove while it is live and Keep… while it is a
+/// suspended passkey.
+@Composable
+private fun KeyRowView(row: ApprovalKeysScreenModel.KeyRow, model: ApprovalKeysScreenModel, busy: Boolean, onRemove: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    row.key.name,
+                    textDecoration = if (row.isLive) null else TextDecoration.LineThrough,
+                    color = if (row.isLive) Color.Unspecified else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (row.isThisDevice) {
+                    Text(
+                        "This device",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(50))
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+            }
+            FingerprintText(row.key.fingerprint)
+            Text(row.detail, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            row.state?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall,
+                    color = if (row.isLive) AttentionOrange else MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        if (row.isSuspended) {
+            TextButton(
+                onClick = { scope.launch { model.confirm(row.key) } },
+                enabled = !busy && model.center.canSign,
+                modifier = Modifier.testTag("approvalKeys.confirm"),
+            ) { Text("Keep…") }
+        }
+        if (row.isLive) {
+            TextButton(onClick = onRemove, enabled = !busy, modifier = Modifier.testTag("approvalKeys.remove")) {
+                Text("Remove", color = MaterialTheme.colorScheme.error)
+            }
+        }
+    }
 }
 
 private fun statusIcon(status: Status) = when (status) {
@@ -363,7 +429,7 @@ private fun ApprovalKeyPasswordForm(model: ApprovalKeysScreenModel, form: Approv
         is ApprovalKeysScreenModel.Form.Remove -> Triple(
             "Remove Key",
             "Removes ${form.key.name} (${ApprovalKeysScreenModel.grouped(form.key.fingerprint)}) with your password " +
-                "and a code, because this device has no key to sign with.",
+                "and a code, because this device has no key to sign with. " + model.removalMessage(form.key),
             "Remove Key",
         )
     }

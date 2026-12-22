@@ -4,19 +4,98 @@ import chat.matron.android.journal.JournalApiError
 import chat.matron.android.journal.arrayOrNull
 import chat.matron.android.journal.boolOrNull
 import chat.matron.android.journal.longOrNull
+import chat.matron.android.journal.objectOrNull
 import chat.matron.android.journal.objects
+import chat.matron.android.journal.stringArrayOrNull
 import chat.matron.android.journal.stringOrNull
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 // The approval-key routes' shapes (protocol "Approval keys (step-up)"). The
 // route implementations live on `JournalApi`, which implements
 // [ApprovalKeysProviding].
+
+/// What kind of approval key: an app's key in secure hardware, or a
+/// browser's passkey, a lower kind that only an `enclave` key can add and
+/// that signs only the journal's own step-up taps. Open, not an enum: a kind
+/// a later journal adds is kept as it is named and treated as a lower kind.
+data class ApprovalKeyKind(val wire: String) {
+    companion object {
+        /// Held in an app's secure hardware: the root of trust for the account.
+        val ENCLAVE = ApprovalKeyKind("enclave")
+        /// A browser's WebAuthn credential.
+        val PASSKEY = ApprovalKeyKind("passkey")
+
+        /// A journal from before kinds names none: every key is then an
+        /// `enclave` one.
+        fun from(wire: String?): ApprovalKeyKind = wire?.let(::ApprovalKeyKind) ?: ENCLAVE
+    }
+}
+
+/// The device that asked for a key, or for a passkey to move to it, as the
+/// journal knows it: its name, platform and time from its sign-in. The person
+/// approving can tell their own new sign-in from one they don't know.
+data class ApprovalKeyDevice(
+    val id: Long,
+    val name: String,
+    /// `web`, `ios`, `macos`, `android`, `windows`, `linux`, or null when the
+    /// device did not say.
+    val platform: String?,
+    val signedInAt: Instant?,
+) {
+    /// The platform in words: "Web browser", "Android".
+    val platformName: String
+        get() = when (platform) {
+            "web" -> "Web browser"
+            "ios" -> "iOS"
+            "macos" -> "macOS"
+            "android" -> "Android"
+            "windows" -> "Windows"
+            "linux" -> "Linux"
+            else -> "Unknown platform"
+        }
+
+    /// "Chrome on laptop · Web browser · signed in 22 Dec 2026, 10:02".
+    fun line(formatter: DateTimeFormatter = defaultFormatter()): String = listOfNotNull(
+        name.ifEmpty { "Unnamed device" },
+        platformName,
+        signedInAt?.let { "signed in ${formatter.format(it)}" },
+    ).joinToString(" · ")
+
+    companion object {
+        fun defaultFormatter(): DateTimeFormatter =
+            DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.SHORT).withZone(ZoneId.systemDefault())
+
+        fun fromJson(json: JsonObject?): ApprovalKeyDevice? {
+            val id = json?.longOrNull("id") ?: return null
+            return ApprovalKeyDevice(
+                id, json.stringOrNull("name") ?: "", json.stringOrNull("platform"),
+                json.longOrNull("signed_in_at")?.let(Instant::ofEpochMilli),
+            )
+        }
+    }
+}
+
+/// A subject as the journal publishes it: a flat object of strings. Anything
+/// else (a number, a nested object) is no subject at all, and nothing is
+/// signed over it.
+internal fun publishedSubject(json: JsonObject?): ApprovalSubject? {
+    json ?: return null
+    val subject = LinkedHashMap<String, String>(json.size)
+    for ((key, value) in json) {
+        val p = (value as? JsonPrimitive)?.takeUnless { it is JsonNull } ?: return null
+        if (!p.isString) return null
+        subject[key] = p.content
+    }
+    return subject
+}
 
 /// One approval key of the account, as `GET /approval-keys` lists it.
 data class ApprovalKeyDTO(
@@ -29,6 +108,18 @@ data class ApprovalKeyDTO(
     val enrolledVia: EnrolledVia? = EnrolledVia.PASSWORD,
     val createdAt: Instant = Instant.EPOCH,
     val revokedAt: Instant? = null,
+    val kind: ApprovalKeyKind = ApprovalKeyKind.ENCLAVE,
+    /// A passkey's exact web origin and relying-party id.
+    val origin: String? = null,
+    val rpID: String? = null,
+    /// A passkey that can be backed up to a cloud account (a password
+    /// manager), rather than kept on one device.
+    val synced: Boolean = false,
+    /// A passkey whose signature counter did not go up: it may have been
+    /// copied, and it signs nothing until an app key confirms or removes it.
+    val suspendedAt: Instant? = null,
+    /// On the account's last live app key: the passkeys removed with it.
+    val revokesPasskeys: List<String> = emptyList(),
 ) {
     enum class EnrolledVia(val wire: String) {
         /// With the password and a two-factor code.
@@ -39,6 +130,10 @@ data class ApprovalKeyDTO(
 
     val fingerprint: String get() = ApprovalKeyEncoding.fingerprint(keyID)
     val isLive: Boolean get() = revokedAt == null
+    val isPasskey: Boolean get() = kind == ApprovalKeyKind.PASSKEY
+    /// An app key: the only kind that turns the account's guards on.
+    val isEnclave: Boolean get() = kind == ApprovalKeyKind.ENCLAVE
+    val isSuspended: Boolean get() = suspendedAt != null
 
     companion object {
         fun fromJson(json: JsonObject?): ApprovalKeyDTO? {
@@ -51,6 +146,12 @@ data class ApprovalKeyDTO(
                 enrolledVia = json.stringOrNull("enrolled_via")?.let { v -> EnrolledVia.entries.firstOrNull { it.wire == v } },
                 createdAt = json.longOrNull("created_at")?.let(Instant::ofEpochMilli) ?: Instant.EPOCH,
                 revokedAt = json.longOrNull("revoked_at")?.let(Instant::ofEpochMilli),
+                kind = ApprovalKeyKind.from(json.stringOrNull("kind")),
+                origin = json.stringOrNull("origin"),
+                rpID = json.stringOrNull("rp_id"),
+                synced = json.boolOrNull("synced") ?: false,
+                suspendedAt = json.longOrNull("suspended_at")?.let(Instant::ofEpochMilli),
+                revokesPasskeys = json.stringArrayOrNull("revokes_passkeys") ?: emptyList(),
             )
         }
     }
@@ -63,8 +164,22 @@ data class ApprovalKeyRequestDTO(
     val keyID: String,
     val name: String,
     val createdAt: Instant = Instant.EPOCH,
+    val kind: ApprovalKeyKind = ApprovalKeyKind.ENCLAVE,
+    /// The device that asked; null from a journal before kinds.
+    val device: ApprovalKeyDevice? = null,
+    /// The exact subject to sign to approve it; null from a journal before
+    /// kinds, or when what it published is not a flat object of strings.
+    val subject: ApprovalSubject? = null,
+    /// A passkey's web origin and relying-party id, and whether it can be
+    /// backed up to a cloud account. [synced] is null when the journal did
+    /// not say: such a passkey request is never approved.
+    val origin: String? = null,
+    val rpID: String? = null,
+    val synced: Boolean? = null,
 ) {
     val fingerprint: String get() = ApprovalKeyEncoding.fingerprint(keyID)
+    val isPasskey: Boolean get() = kind == ApprovalKeyKind.PASSKEY
+    val isEnclave: Boolean get() = kind == ApprovalKeyKind.ENCLAVE
 
     companion object {
         fun fromJson(json: JsonObject): ApprovalKeyRequestDTO? {
@@ -73,6 +188,45 @@ data class ApprovalKeyRequestDTO(
             return ApprovalKeyRequestDTO(
                 id, keyID, json.stringOrNull("name") ?: "",
                 json.longOrNull("created_at")?.let(Instant::ofEpochMilli) ?: Instant.EPOCH,
+                kind = ApprovalKeyKind.from(json.stringOrNull("kind")),
+                device = ApprovalKeyDevice.fromJson(json.objectOrNull("device")),
+                subject = publishedSubject(json.objectOrNull("subject")),
+                origin = json.stringOrNull("origin"),
+                rpID = json.stringOrNull("rp_id"),
+                synced = json.boolOrNull("synced"),
+            )
+        }
+    }
+}
+
+/// A browser's request to move one of the account's passkeys to its new
+/// sign-in. A passkey's own signature proves the authenticator is there, not
+/// what the person saw, so an app key must approve the move.
+data class ApprovalKeyAttachRequestDTO(
+    val id: String,
+    val keyID: String,
+    val name: String,
+    val origin: String? = null,
+    val createdAt: Instant = Instant.EPOCH,
+    /// The sign-in the passkey would move to.
+    val device: ApprovalKeyDevice,
+    /// The exact subject to sign; null when what the journal published is
+    /// not a flat object of strings.
+    val subject: ApprovalSubject?,
+) {
+    val fingerprint: String get() = ApprovalKeyEncoding.fingerprint(keyID)
+
+    companion object {
+        /// Null without an id, a key or a device: a move to no known device
+        /// is nothing a person can check, so it is not offered.
+        fun fromJson(json: JsonObject): ApprovalKeyAttachRequestDTO? {
+            val id = json.stringOrNull("id") ?: return null
+            val keyID = json.stringOrNull("key_id") ?: return null
+            val device = ApprovalKeyDevice.fromJson(json.objectOrNull("device")) ?: return null
+            return ApprovalKeyAttachRequestDTO(
+                id, keyID, json.stringOrNull("name") ?: "", json.stringOrNull("origin"),
+                json.longOrNull("created_at")?.let(Instant::ofEpochMilli) ?: Instant.EPOCH,
+                device, publishedSubject(json.objectOrNull("subject")),
             )
         }
     }
@@ -87,10 +241,16 @@ data class ApprovalKeysState(
     /// Every key of the account, revoked ones included, oldest first.
     val keys: List<ApprovalKeyDTO>,
     val requests: List<ApprovalKeyRequestDTO> = emptyList(),
+    /// Browsers asking for one of the account's passkeys to move to them.
+    val attachRequests: List<ApprovalKeyAttachRequestDTO> = emptyList(),
+    /// The kinds this journal can enrol.
+    val kinds: List<ApprovalKeyKind> = listOf(ApprovalKeyKind.ENCLAVE),
 ) {
-    /// The account has a key while one is not revoked, attached or not: from
-    /// then on the guarded requests need a signature.
-    val hasActiveKey: Boolean get() = keys.any { it.isLive }
+    /// The account has a key while an app (enclave) key is not revoked,
+    /// attached or not: from then on the guarded requests need a signature.
+    /// A passkey never counts: one only exists while an app key stands
+    /// behind it.
+    val hasActiveKey: Boolean get() = keys.any { it.isLive && it.isEnclave }
 
     fun key(keyID: String): ApprovalKeyDTO? = keys.firstOrNull { it.keyID == keyID }
 
@@ -106,6 +266,9 @@ data class ApprovalKeysState(
                 journal = obj.stringOrNull("journal"),
                 keys = keys,
                 requests = obj.arrayOrNull("requests")?.objects()?.mapNotNull(ApprovalKeyRequestDTO::fromJson) ?: emptyList(),
+                attachRequests = obj.arrayOrNull("attach_requests")?.objects()
+                    ?.mapNotNull(ApprovalKeyAttachRequestDTO::fromJson) ?: emptyList(),
+                kinds = obj.stringArrayOrNull("kinds")?.map(::ApprovalKeyKind) ?: listOf(ApprovalKeyKind.ENCLAVE),
             )
         }
     }
@@ -195,6 +358,11 @@ interface ApprovalKeysProviding {
     suspend fun revokeApprovalKey(keyID: String, approval: SignedApproval)
     suspend fun revokeApprovalKey(keyID: String, password: String, code: String)
     suspend fun attachApprovalKey(approval: SignedApproval): ApprovalKeyDTO
+    /// Moves a passkey to the browser sign-in that asked, signed by this
+    /// device's key over the request's `{op:'attach_key', key_id, device}`.
+    suspend fun approveAttachRequest(id: String, approval: SignedApproval)
+    /// Lifts a passkey's suspension, signed `{op:'confirm_key', key_id}`.
+    suspend fun confirmApprovalKey(keyID: String, approval: SignedApproval)
 }
 
 /// `approval` as a request body field.

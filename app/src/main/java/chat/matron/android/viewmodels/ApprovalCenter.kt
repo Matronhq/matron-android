@@ -2,10 +2,12 @@ package chat.matron.android.viewmodels
 
 import chat.matron.android.journal.JournalApiError
 import chat.matron.android.journal.approvals.ApprovalError
+import chat.matron.android.journal.approvals.ApprovalKeyAttachRequestDTO
 import chat.matron.android.journal.approvals.ApprovalKeyDTO
 import chat.matron.android.journal.approvals.ApprovalKeyEncoding
 import chat.matron.android.journal.approvals.ApprovalKeyError
 import chat.matron.android.journal.approvals.ApprovalKeyFailure
+import chat.matron.android.journal.approvals.ApprovalKeyKind
 import chat.matron.android.journal.approvals.ApprovalKeyRequestDTO
 import chat.matron.android.journal.approvals.ApprovalKeysProviding
 import chat.matron.android.journal.approvals.ApprovalKeysState
@@ -441,28 +443,119 @@ class ApprovalCenter(
     }
 
     /// Approves another device's request, signing for the fingerprint the
-    /// user has compared.
+    /// user has compared. A passkey's request is signed over the subject the
+    /// journal published, and only when that subject says exactly what the
+    /// sheet shows; anything else is refused before the sheet, and before
+    /// the biometric is asked for.
     suspend fun approve(request: ApprovalKeyRequestDTO) {
-        val approval = sign(
-            ApprovalRequest(
-                kind = ApprovalStatement.Kind.Account, subject = ApprovalSubjects.enrolKey(request.keyID),
-                headline = "Add an approval key for ${request.name}",
-                detail = "Check that ${request.name} shows the fingerprint ${request.fingerprint}. " +
-                    "Once added, that device can approve dangerous actions.",
-            ),
-        ) ?: throw ApprovalError.NoKeyOnThisDevice
+        val asked = request.device?.let { "Asked from ${it.line()}." }
+        val toSign = when {
+            request.isPasskey -> {
+                val subject = ApprovalSubjects.passkeyEnrolment(
+                    published = request.subject, keyID = request.keyID, name = request.name,
+                    origin = request.origin, rpID = request.rpID, synced = request.synced,
+                ) ?: throw ApprovalError.SubjectMismatch(UNREADABLE_REQUEST)
+                ApprovalRequest(
+                    kind = ApprovalStatement.Kind.Account, subject = subject,
+                    headline = "Add a passkey for ${request.name}",
+                    detail = listOfNotNull(
+                        asked,
+                        "For ${request.origin}",
+                        if (request.synced == true) {
+                            "Synced passkey: it can be copied to the browser's cloud account."
+                        } else {
+                            "This device only: the passkey stays on the device that made it."
+                        },
+                        "Check that the browser shows the fingerprint ${request.fingerprint}. A passkey can approve " +
+                            "step-up questions in that browser; it can't add keys or change the account.",
+                    ).joinToString("\n"),
+                )
+            }
+            request.isEnclave -> {
+                val subject = ApprovalSubjects.enclaveEnrolment(request.subject, request.keyID)
+                    ?: throw ApprovalError.SubjectMismatch(UNREADABLE_REQUEST)
+                ApprovalRequest(
+                    kind = ApprovalStatement.Kind.Account, subject = subject,
+                    headline = "Add an approval key for ${request.name}",
+                    detail = listOfNotNull(
+                        asked,
+                        "Check that ${request.name} shows the fingerprint ${request.fingerprint}. " +
+                            "Once added, that device can approve dangerous actions.",
+                    ).joinToString("\n"),
+                )
+            }
+            // A kind this app does not know: it cannot say what approving it means.
+            else -> throw ApprovalError.SubjectMismatch(UNREADABLE_REQUEST)
+        }
+        val approval = sign(toSign) ?: throw ApprovalError.NoKeyOnThisDevice
         api.approveApprovalKeyRequest(request.id, approval)
         refresh()
+    }
+
+    /// Lets a passkey move to the browser sign-in that asked for it. A
+    /// passkey can't move itself: its own signature proves the authenticator
+    /// was there, not what the person saw. Signed only when the published
+    /// subject is exactly "attach this key to that device", for a key the
+    /// account lists as a live passkey.
+    suspend fun approveAttach(request: ApprovalKeyAttachRequestDTO) {
+        val listed = _state.value?.key(request.keyID)
+        val subject = ApprovalSubjects.passkeyAttach(request.subject, request.keyID, request.device.id)
+        if (listed == null || !listed.isPasskey || !listed.isLive || subject == null) {
+            throw ApprovalError.SubjectMismatch(UNREADABLE_REQUEST)
+        }
+        val approval = sign(
+            ApprovalRequest(
+                kind = ApprovalStatement.Kind.Account, subject = subject,
+                headline = "Use the passkey ${request.name} in a new sign-in",
+                detail = listOfNotNull(
+                    "Asked from ${request.device.line()}.",
+                    request.origin?.let { "For $it" },
+                    "Passkey fingerprint ${request.fingerprint}. Approve only if you just signed in there yourself.",
+                ).joinToString("\n"),
+            ),
+        ) ?: throw ApprovalError.NoKeyOnThisDevice
+        api.approveAttachRequest(request.id, approval)
+        refresh()
+    }
+
+    /// Lifts a suspended passkey's suspension: its signature counter did not
+    /// go up, and the user says that was them.
+    suspend fun confirmPasskey(key: ApprovalKeyDTO) {
+        if (!key.isPasskey || !key.isLive || !key.isSuspended) return
+        val approval = sign(
+            ApprovalRequest(
+                kind = ApprovalStatement.Kind.Account, subject = ApprovalSubjects.confirmKey(key.keyID),
+                headline = "Keep the passkey ${key.name}",
+                detail = "Fingerprint ${key.fingerprint}. Its signature counter went backwards, which can mean it was " +
+                    "copied. Keep it only if you know why, for example you restored its device or security key. " +
+                    "If not, remove it.",
+            ),
+        ) ?: throw ApprovalError.NoKeyOnThisDevice
+        api.confirmApprovalKey(key.keyID, approval)
+        refresh()
+    }
+
+    /// The passkeys removed with [key] when it is the account's last app
+    /// key: every passkey exists because an app key vouched for it. One the
+    /// list does not hold is still named, by its fingerprint.
+    fun passkeysRemoved(key: ApprovalKeyDTO): List<ApprovalKeyDTO> = key.revokesPasskeys.map { id ->
+        _state.value?.key(id) ?: ApprovalKeyDTO(keyID = id, name = "", deviceID = null, kind = ApprovalKeyKind.PASSKEY)
     }
 
     /// Removes a key with this device's signature. A removed key can never be
     /// added again; when it is this device's own, it is deleted.
     suspend fun revoke(key: ApprovalKeyDTO) {
+        var detail = "Fingerprint ${key.fingerprint}. It will no longer be able to approve anything, and can't be added back."
+        val passkeys = passkeysRemoved(key)
+        if (passkeys.isNotEmpty()) {
+            detail += "\nIt's the last app key, so these passkeys are removed with it: " +
+                passkeys.joinToString(", ") { "${it.name.ifEmpty { "Passkey" }} (${it.fingerprint})" } + "."
+        }
         val approval = sign(
             ApprovalRequest(
                 kind = ApprovalStatement.Kind.Account, subject = ApprovalSubjects.revokeKey(key.keyID),
-                headline = "Remove the approval key ${key.name}",
-                detail = "Fingerprint ${key.fingerprint}. It will no longer be able to approve anything, and can't be added back.",
+                headline = if (key.isPasskey) "Remove the passkey ${key.name}" else "Remove the approval key ${key.name}",
+                detail = detail,
             ),
         ) ?: throw ApprovalError.NoKeyOnThisDevice
         api.revokeApprovalKey(key.keyID, approval)
@@ -522,6 +615,10 @@ class ApprovalCenter(
     }
 
     companion object {
+        /// Why a request another device made was not put on the sheet.
+        const val UNREADABLE_REQUEST = "This request can't be shown exactly as it would be signed, so it can't be " +
+            "approved here. Update the app, or approve it on another device."
+
         /// What the system's biometric prompt says.
         fun reason(request: ApprovalRequest): String =
             request.button?.let { "$it: ${request.headline}" } ?: request.headline

@@ -70,6 +70,8 @@ class ApprovalKeysScreenTest {
         override suspend fun revokeApprovalKey(keyID: String, approval: SignedApproval) = Unit
         override suspend fun revokeApprovalKey(keyID: String, password: String, code: String) = Unit
         override suspend fun attachApprovalKey(approval: SignedApproval) = error("fixture")
+        override suspend fun approveAttachRequest(id: String, approval: SignedApproval) = Unit
+        override suspend fun confirmApprovalKey(keyID: String, approval: SignedApproval) = Unit
     }
 
     private val created = Instant.parse("2026-11-12T10:00:00Z")
