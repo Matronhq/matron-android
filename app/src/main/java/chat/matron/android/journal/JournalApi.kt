@@ -648,6 +648,17 @@ class JournalApi(
     override suspend fun attachApprovalKey(approval: SignedApproval): ApprovalKeyDTO =
         approvalKeyOf(approvalKeyRequest("/approval-keys/attach", buildJsonObject { put("approval", approval.toJson()) }))
 
+    override suspend fun approveAttachRequest(id: String, approval: SignedApproval) {
+        approvalKeyRequest(
+            "/approval-keys/attach-requests/${pathSegment(id)}/approve",
+            buildJsonObject { put("approval", approval.toJson()) },
+        )
+    }
+
+    override suspend fun confirmApprovalKey(keyID: String, approval: SignedApproval) {
+        approvalKeyRequest("/approval-keys/${pathSegment(keyID)}/confirm", buildJsonObject { put("approval", approval.toJson()) })
+    }
+
     // MARK: Account unlock (protocol "Panic lock")
 
     override suspend fun unlockAccount(approval: SignedApproval): AccountUnlockResult {

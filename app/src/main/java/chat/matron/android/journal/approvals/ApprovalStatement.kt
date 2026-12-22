@@ -234,6 +234,84 @@ object ApprovalSubjects {
     fun revokeKey(keyID: String): ApprovalSubject = mapOf("op" to "revoke_key", "key_id" to keyID)
     fun attachKey(keyID: String): ApprovalSubject = mapOf("op" to "attach_key", "key_id" to keyID)
 
+    /// Moves a passkey to another sign-in: signed by an app key, naming the
+    /// device it moves to.
+    fun attachKey(keyID: String, device: Long): ApprovalSubject =
+        mapOf("op" to "attach_key", "key_id" to keyID, "device" to device.toString())
+
+    /// Lifts a passkey's suspension.
+    fun confirmKey(keyID: String): ApprovalSubject = mapOf("op" to "confirm_key", "key_id" to keyID)
+
+    /// A subject built by the journal's own rule: a value over 200 UTF-16
+    /// units goes in as the hash of its UTF-8 bytes, under `<name>_sha256`.
+    internal fun bounded(fields: Map<String, String>): ApprovalSubject = buildMap {
+        for ((key, value) in fields) {
+            if (value.length > MAX_LENGTH) put("${key}_sha256", sha256(value)) else put(key, value)
+        }
+    }
+
+    /// The subject that approves a passkey's enrolment, when the one the
+    /// journal published says exactly what the request around it says, which
+    /// is what the app shows: this key, a passkey, the same name, origin and
+    /// relying-party id (the origin's own host), the same "can be backed up"
+    /// answer, and a credential hash. The journal publishes the subject
+    /// because only it holds the credential id; the app still refuses to
+    /// sign one whose words don't match what it shows. Null when they don't.
+    fun passkeyEnrolment(
+        published: ApprovalSubject?,
+        keyID: String,
+        name: String,
+        origin: String?,
+        rpID: String?,
+        synced: Boolean?,
+    ): ApprovalSubject? {
+        if (published == null || origin == null || rpID == null || synced == null) return null
+        if (webOriginHost(origin) != rpID) return null
+        val hash = published["credential_id_sha256"]?.takeIf(::isHex64) ?: return null
+        val expected = bounded(
+            mapOf(
+                "op" to "enrol_key", "key_id" to keyID, "kind" to "passkey", "rp_id" to rpID, "origin" to origin,
+                "name" to name, "synced" to if (synced) "true" else "false",
+            ),
+        ) + ("credential_id_sha256" to hash)
+        return if (published == expected) expected else null
+    }
+
+    /// An app key's enrolment subject, when the journal published none (one
+    /// from before kinds) or published exactly this one. Null otherwise.
+    fun enclaveEnrolment(published: ApprovalSubject?, keyID: String): ApprovalSubject? {
+        val expected = enrolKey(keyID)
+        return if (published == null || published == expected) expected else null
+    }
+
+    /// The subject that moves a passkey to a device, when the one the
+    /// journal published is exactly it. Null otherwise.
+    fun passkeyAttach(published: ApprovalSubject?, keyID: String, device: Long): ApprovalSubject? {
+        val expected = attachKey(keyID, device)
+        return if (published == expected) expected else null
+    }
+
+    /// The host of [origin] when it is exactly a web origin a passkey could
+    /// be made on: `https://host[:port]` and nothing else (or `http` on the
+    /// local machine, for development), written the one way a browser
+    /// reports it. Null for anything else: user info, a path, capitals, a
+    /// host that is not plain ASCII.
+    internal fun webOriginHost(origin: String): String? {
+        if (origin.length > MAX_LENGTH) return null
+        val uri = runCatching { java.net.URI(origin) }.getOrNull() ?: return null
+        val scheme = uri.scheme ?: return null
+        val host = uri.host?.takeIf { it.isNotEmpty() } ?: return null
+        val local = host == "localhost" || host == "127.0.0.1"
+        if (scheme != "https" && !(local && scheme == "http")) return null
+        val port = uri.port
+        if (port == (if (scheme == "https") 443 else 80)) return null
+        val rebuilt = "$scheme://$host" + (if (port == -1) "" else ":$port")
+        if (rebuilt != origin || host != host.lowercase(java.util.Locale.ROOT)) return null
+        return host
+    }
+
+    private fun isHex64(text: String): Boolean = text.length == 64 && text.all { it in '0'..'9' || it in 'a'..'f' }
+
     /// Unlocks the account, from a device the lock froze. [since] (the lock's
     /// start, epoch ms, in decimal) ties the statement to this lock.
     fun clearPanic(since: Long): ApprovalSubject = mapOf("op" to "clear_panic", "since" to since.toString())

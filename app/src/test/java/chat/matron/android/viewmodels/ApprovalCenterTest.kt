@@ -2,7 +2,12 @@ package chat.matron.android.viewmodels
 
 import chat.matron.android.journal.JournalApiError
 import chat.matron.android.journal.approvals.ApprovalError
+import chat.matron.android.journal.approvals.ApprovalKeyAttachRequestDTO
 import chat.matron.android.journal.approvals.ApprovalKeyDTO
+import chat.matron.android.journal.approvals.ApprovalKeyDevice
+import chat.matron.android.journal.approvals.ApprovalKeyKind
+import chat.matron.android.journal.approvals.ApprovalKeyRequestDTO
+import java.time.Instant
 import chat.matron.android.journal.approvals.ApprovalKeyError
 import chat.matron.android.journal.approvals.ApprovalKeyFailure
 import chat.matron.android.journal.approvals.ApprovalRequest
@@ -340,5 +345,269 @@ class ApprovalCenterTest {
         assertEquals("journal.example:8443", ApprovalCenter.journalHost("https://journal.example:8443/x"))
         assertEquals("localhost:8080", ApprovalCenter.journalHost("http://localhost:8080"))
         assertEquals("localhost", ApprovalCenter.journalHost("http://localhost:80"))
+    }
+
+    // MARK: Passkeys
+
+    private val passkeyID = "ef".repeat(32)
+    private val browser = ApprovalKeyDevice(21, "Chrome", "web", Instant.ofEpochMilli(1_790_000_000_000))
+    private val passkeySubject = mapOf(
+        "op" to "enrol_key", "key_id" to passkeyID, "kind" to "passkey", "rp_id" to "chat.example",
+        "origin" to "https://chat.example", "credential_id_sha256" to "0a".repeat(32), "name" to "Work laptop",
+        "synced" to "true",
+    )
+
+    private fun passkeyRequest(subject: Map<String, String>?, synced: Boolean? = true) = ApprovalKeyRequestDTO(
+        "kr_p", passkeyID, "Work laptop", kind = ApprovalKeyKind.PASSKEY, device = browser, subject = subject,
+        origin = "https://chat.example", rpID = "chat.example", synced = synced,
+    )
+
+    private fun passkey(device: Long? = 21, suspended: Boolean = false) = ApprovalKeyDTO(
+        passkeyID, name = "Work laptop", deviceID = device, kind = ApprovalKeyKind.PASSKEY,
+        origin = "https://chat.example", rpID = "chat.example",
+        suspendedAt = if (suspended) Instant.ofEpochMilli(1_790_000_100_000) else null,
+    )
+
+    /// Starts [work], confirms the sheet it puts up, and returns what the
+    /// sheet showed.
+    private suspend fun kotlinx.coroutines.test.TestScope.confirming(center: ApprovalCenter, work: suspend () -> Unit): ApprovalRequest {
+        val running = async { work() }
+        runCurrent()
+        val shown = center.prompt.value!!.request
+        center.confirm()
+        running.await()
+        return shown
+    }
+
+    /// Expects [work] to be refused before anything is put on the sheet.
+    private suspend fun kotlinx.coroutines.test.TestScope.refused(center: ApprovalCenter, label: String, work: suspend () -> Unit) {
+        val running = async { runCatching { work() } }
+        runCurrent()
+        assertNull("$label: reached the sheet", center.prompt.value)
+        val error = running.await().exceptionOrNull()
+        assertTrue("$label: $error", error is ApprovalError.SubjectMismatch)
+    }
+
+    @Test
+    fun approvingAPasskeySignsThePublishedSubjectAndShowsTheAskingDevice() = runTest {
+        val center = center()
+        enrolled(center)
+        journal.requests += passkeyRequest(passkeySubject)
+        center.refresh()
+        val request = center.state.value!!.requests.single()
+        val shown = confirming(center) { center.approve(request) }
+        assertEquals(passkeySubject, shown.subject)
+        val detail = shown.detail!!
+        assertTrue(detail, detail.contains("Asked from Chrome · Web browser · signed in"))
+        assertTrue(detail, detail.contains("For https://chat.example"))
+        assertTrue(detail, detail.contains("Synced passkey"))
+        assertTrue(detail, detail.contains(passkeyID.take(8)))
+        // The journal took exactly that subject, as an account statement.
+        val accepted = journal.accepted.last()
+        assertEquals("account", accepted.stringOrNull("type"))
+        assertEquals("true", accepted.objectOrNull("subject")!!.stringOrNull("synced"))
+        assertTrue(journal.keys.last().isPasskey)
+    }
+
+    @Test
+    fun aDeviceOnlyPasskeyIsShownAsOne() = runTest {
+        val center = center()
+        enrolled(center)
+        journal.requests += passkeyRequest(passkeySubject + ("synced" to "false"), synced = false)
+        center.refresh()
+        val shown = confirming(center) { center.approve(center.state.value!!.requests.single()) }
+        assertTrue(shown.detail, shown.detail!!.contains("This device only"))
+        assertEquals("false", shown.subject["synced"])
+    }
+
+    @Test
+    fun aPasskeyRequestWhoseSubjectSaysSomethingElseIsRefusedBeforeTheSheet() = runTest {
+        val center = center()
+        enrolled(center)
+        val forged = mapOf(
+            "another key" to passkeySubject + ("key_id" to "12".repeat(32)),
+            "another origin" to passkeySubject + ("origin" to "https://evil.example"),
+            "an rp id that is not the origin's host" to passkeySubject + ("rp_id" to "example"),
+            "another name" to passkeySubject + ("name" to "Phone"),
+            "device only, shown as synced" to passkeySubject + ("synced" to "false"),
+            "an extra member" to passkeySubject + ("extra" to "1"),
+            "an enclave kind" to passkeySubject + ("kind" to "enclave"),
+            "the short form" to mapOf("op" to "enrol_key", "key_id" to passkeyID),
+            "a credential hash that is not one" to passkeySubject + ("credential_id_sha256" to "x"),
+            "no subject" to null,
+        )
+        for ((label, subject) in forged) {
+            journal.requests.clear()
+            journal.requests += passkeyRequest(subject)
+            center.refresh()
+            refused(center, label) { center.approve(center.state.value!!.requests.single()) }
+        }
+        // A request of a kind this app does not know is refused too.
+        journal.requests.clear()
+        journal.requests += passkeyRequest(passkeySubject).copy(kind = ApprovalKeyKind("later"))
+        center.refresh()
+        refused(center, "an unknown kind") { center.approve(center.state.value!!.requests.single()) }
+        assertEquals("only the enrolment's own key", 1, journal.keys.size)
+    }
+
+    @Test
+    fun anAppKeyRequestWithAPublishedSubjectThatDiffersIsRefused() = runTest {
+        val center = center()
+        enrolled(center)
+        journal.requests += ApprovalKeyRequestDTO(
+            "kr_1", "cd".repeat(32), "Tablet", device = browser, subject = mapOf("op" to "enrol_key", "key_id" to passkeyID),
+        )
+        center.refresh()
+        refused(center, "another key's subject") { center.approve(center.state.value!!.requests.single()) }
+    }
+
+    @Test
+    fun anAppKeyRequestFromAJournalWithKindsShowsTheAskingDevice() = runTest {
+        val center = center()
+        enrolled(center)
+        val newKey = "cd".repeat(32)
+        journal.requests += ApprovalKeyRequestDTO(
+            "kr_1", newKey, "Tablet", device = browser.copy(name = "Tablet", platform = "android"),
+            subject = mapOf("op" to "enrol_key", "key_id" to newKey),
+        )
+        center.refresh()
+        val shown = confirming(center) { center.approve(center.state.value!!.requests.single()) }
+        assertEquals(mapOf("op" to "enrol_key", "key_id" to newKey), shown.subject)
+        assertTrue(shown.detail, shown.detail!!.contains("Asked from Tablet · Android · signed in"))
+    }
+
+    @Test
+    fun approvingAMoveSignsAttachKeyForThatDevice() = runTest {
+        val center = center()
+        enrolled(center)
+        journal.keys += passkey(device = null)
+        val subject = mapOf("op" to "attach_key", "key_id" to passkeyID, "device" to "21")
+        journal.attachRequests += ApprovalKeyAttachRequestDTO(
+            "ar_1", passkeyID, "Work laptop", "https://chat.example", device = browser, subject = subject,
+        )
+        center.refresh()
+        val request = center.state.value!!.attachRequests.single()
+        val shown = confirming(center) { center.approveAttach(request) }
+        assertEquals(subject, shown.subject)
+        assertTrue(shown.detail, shown.detail!!.contains("Asked from Chrome · Web browser"))
+        assertTrue(shown.detail, shown.detail!!.contains("https://chat.example"))
+        assertEquals(listOf("ar_1"), journal.approvedAttaches)
+        assertEquals("account", journal.accepted.last().stringOrNull("type"))
+        assertEquals(21L, journal.keys.last().deviceID)
+        assertTrue(center.state.value!!.attachRequests.isEmpty())
+    }
+
+    @Test
+    fun aMoveIsShownUnderTheNameAndOriginTheAccountLists() = runTest {
+        val center = center()
+        enrolled(center)
+        journal.keys += passkey(device = null)
+        // The request's own labels say another passkey; the key it names is
+        // the one that would move.
+        journal.attachRequests += ApprovalKeyAttachRequestDTO(
+            "ar_1", passkeyID, "Home desktop", "https://other.example", device = browser,
+            subject = mapOf("op" to "attach_key", "key_id" to passkeyID, "device" to "21"),
+        )
+        center.refresh()
+        val shown = confirming(center) { center.approveAttach(center.state.value!!.attachRequests.single()) }
+        assertEquals("Use the passkey Work laptop in a new sign-in", shown.headline)
+        assertTrue(shown.detail, shown.detail!!.contains("For https://chat.example"))
+        assertTrue(shown.detail, !shown.detail!!.contains("other.example"))
+    }
+
+    @Test
+    fun aMoveForAnotherDeviceOpOrKindOfKeyIsRefused() = runTest {
+        val center = center()
+        val mine = enrolled(center)
+        journal.keys += passkey(device = null)
+        val subjects = listOf(
+            mapOf("op" to "attach_key", "key_id" to passkeyID, "device" to "22"),
+            mapOf("op" to "attach_key", "key_id" to passkeyID),
+            mapOf("op" to "enrol_key", "key_id" to passkeyID, "device" to "21"),
+            mapOf("op" to "attach_key", "key_id" to passkeyID, "device" to "21", "extra" to "1"),
+            null,
+        )
+        for (subject in subjects) {
+            journal.attachRequests.clear()
+            journal.attachRequests += ApprovalKeyAttachRequestDTO("ar_1", passkeyID, "Work laptop", device = browser, subject = subject)
+            center.refresh()
+            refused(center, "$subject") { center.approveAttach(center.state.value!!.attachRequests.single()) }
+        }
+        // An app key never moves this way, whatever the subject says.
+        journal.attachRequests.clear()
+        journal.attachRequests += ApprovalKeyAttachRequestDTO(
+            "ar_2", mine.keyID, "Pixel", device = browser,
+            subject = mapOf("op" to "attach_key", "key_id" to mine.keyID, "device" to "21"),
+        )
+        center.refresh()
+        refused(center, "an app key's move") { center.approveAttach(center.state.value!!.attachRequests.single()) }
+        // Nor a passkey that was removed, or one the account does not list.
+        journal.attachRequests.clear()
+        journal.keys[journal.keys.lastIndex] = passkey(device = null).copy(revokedAt = Instant.now())
+        journal.attachRequests += ApprovalKeyAttachRequestDTO(
+            "ar_3", passkeyID, "Work laptop", device = browser,
+            subject = mapOf("op" to "attach_key", "key_id" to passkeyID, "device" to "21"),
+        )
+        center.refresh()
+        refused(center, "a removed passkey") { center.approveAttach(center.state.value!!.attachRequests.single()) }
+        assertTrue(journal.approvedAttaches.isEmpty())
+    }
+
+    @Test
+    fun keepingASuspendedPasskeySignsConfirmKey() = runTest {
+        val center = center()
+        enrolled(center)
+        journal.keys += passkey(suspended = true)
+        center.refresh()
+        val key = center.state.value!!.key(passkeyID)!!
+        val shown = confirming(center) { center.confirmPasskey(key) }
+        assertEquals(mapOf("op" to "confirm_key", "key_id" to passkeyID), shown.subject)
+        assertEquals(listOf(passkeyID), journal.confirmed)
+        assertEquals(false, center.state.value!!.key(passkeyID)!!.isSuspended)
+        // A passkey that is not suspended, or an app key, is never confirmed.
+        center.confirmPasskey(center.state.value!!.key(passkeyID)!!)
+        center.confirmPasskey(journal.keys.first())
+        assertNull(center.prompt.value)
+        assertEquals(1, journal.confirmed.size)
+    }
+
+    @Test
+    fun removingTheLastAppKeyNamesThePasskeysThatGoWithIt() = runTest {
+        val center = center()
+        val mine = enrolled(center)
+        val unlisted = "9b".repeat(32)
+        journal.keys[0] = mine.copy(revokesPasskeys = listOf(passkeyID, unlisted))
+        journal.keys += passkey()
+        center.refresh()
+        val key = center.state.value!!.key(mine.keyID)!!
+        assertEquals(listOf("Work laptop", ""), center.passkeysRemoved(key).map { it.name })
+        val shown = confirming(center) { center.revoke(key) }
+        assertTrue(shown.detail, shown.detail!!.contains("Work laptop (${passkeyID.take(8)})"))
+        assertTrue(shown.detail, shown.detail!!.contains("Passkey (${unlisted.take(8)})"))
+        assertEquals("Remove the approval key Pixel of alice", shown.headline)
+    }
+
+    @Test
+    fun removingAPasskeySignsRevokeAndSaysPasskey() = runTest {
+        val center = center()
+        enrolled(center)
+        journal.keys += passkey()
+        center.refresh()
+        val shown = confirming(center) { center.revoke(center.state.value!!.key(passkeyID)!!) }
+        assertEquals("Remove the passkey Work laptop", shown.headline)
+        assertEquals(mapOf("op" to "revoke_key", "key_id" to passkeyID), shown.subject)
+        assertEquals(false, journal.keys.last().isLive)
+        // This device's own key is untouched.
+        assertEquals(ApprovalCenter.Status.Ready, center.status.value)
+    }
+
+    @Test
+    fun aPasskeyAloneNeverCountsAsTheAccountHavingAKey() = runTest {
+        journal.keys += passkey()
+        val center = center()
+        center.refresh()
+        assertEquals(false, center.accountHasKey)
+        assertEquals(ApprovalCenter.Status.NoAccountKey, center.status.value)
+        assertNull(center.sign(tap))
     }
 }

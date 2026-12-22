@@ -61,6 +61,123 @@ class ApprovalKeysApiTest {
     }
 
     @Test
+    fun readsKindsPasskeysDevicesAndAttachRequests() = runBlocking {
+        val app = "a".repeat(64)
+        val passkey = "e".repeat(64)
+        val device = """{"id":21,"name":"Chrome","platform":"web","signed_in_at":1790000000000}"""
+        server.enqueue(
+            json(
+                200,
+                """{"enabled":true,"journal":"journal.example","kinds":["enclave","passkey"],"keys":[
+                |{"key_id":"$app","public_key":"pk","name":"Pixel","device_id":7,"kind":"enclave","created_at":1000,
+                | "revoked_at":null,"revokes_passkeys":["$passkey"]},
+                |{"key_id":"$passkey","public_key":"x","name":"Work laptop","device_id":21,"kind":"passkey",
+                | "rp_id":"chat.example","origin":"https://chat.example","synced":true,"backed_up":false,
+                | "suspended_at":1790000100000,"created_at":1000,"revoked_at":null}],
+                |"requests":[
+                |{"id":"kr_1","key_id":"${"c".repeat(64)}","name":"Home","created_at":1,"kind":"passkey","device":$device,
+                | "rp_id":"chat.example","origin":"https://chat.example","synced":false,
+                | "subject":{"op":"enrol_key","key_id":"${"c".repeat(64)}"}},
+                |{"id":"kr_2","key_id":"${"d".repeat(64)}","name":"Odd","created_at":1,"kind":"enclave","device":$device,
+                | "subject":{"op":"enrol_key","n":1}},
+                |{"id":"kr_3","key_id":"${"f".repeat(64)}","name":"Gone","created_at":1,"kind":"passkey",
+                | "device":{"id":null,"name":null,"platform":null,"signed_in_at":null}}],
+                |"attach_requests":[
+                |{"id":"ar_1","key_id":"$passkey","name":"Work laptop","origin":"https://chat.example","created_at":2,
+                | "device":$device,"subject":{"op":"attach_key","key_id":"$passkey","device":"21"}},
+                |{"id":"ar_2","key_id":"$passkey","name":"Work laptop","created_at":2,
+                | "device":{"id":null,"name":null,"platform":null,"signed_in_at":null},"subject":{}}]}""".trimMargin(),
+            ),
+        )
+        val state = api().approvalKeys()
+        assertEquals(listOf(ApprovalKeyKind.ENCLAVE, ApprovalKeyKind.PASSKEY), state.kinds)
+        assertEquals(ApprovalKeyKind.ENCLAVE, state.keys[0].kind)
+        assertEquals(listOf(passkey), state.keys[0].revokesPasskeys)
+        val pk = state.keys[1]
+        assertTrue(pk.isPasskey)
+        assertEquals("https://chat.example", pk.origin)
+        assertEquals("chat.example", pk.rpID)
+        assertTrue(pk.synced)
+        assertTrue(pk.isSuspended)
+        assertTrue("the app key counts", state.hasActiveKey)
+        val request = state.requests[0]
+        assertTrue(request.isPasskey)
+        assertEquals(ApprovalKeyDevice(21, "Chrome", "web", Instant.ofEpochMilli(1_790_000_000_000)), request.device)
+        assertEquals("Web browser", request.device?.platformName)
+        assertEquals("enrol_key", request.subject?.get("op"))
+        assertEquals(false, request.synced)
+        assertEquals("a subject that is not all strings is no subject", null, state.requests[1].subject)
+        assertEquals("a device the journal no longer has is none", null, state.requests[2].device)
+        assertEquals("storage the journal did not state is unknown", null, state.requests[2].synced)
+        // A move to no known device is not offered.
+        val attach = state.attachRequests.single()
+        assertEquals(21L, attach.device.id)
+        assertEquals(mapOf("op" to "attach_key", "key_id" to passkey, "device" to "21"), attach.subject)
+    }
+
+    @Test
+    fun aJournalFromBeforeKindsIsAllAppKeys() = runBlocking {
+        server.enqueue(
+            json(
+                200,
+                """{"enabled":true,"journal":"journal.example","keys":[{"key_id":"aa","name":"Pixel","device_id":3,"created_at":1}],
+                |"requests":[{"id":"kr_1","key_id":"bb","name":"Tablet","created_at":1}]}""".trimMargin(),
+            ),
+        )
+        val state = api().approvalKeys()
+        assertEquals(ApprovalKeyKind.ENCLAVE, state.keys[0].kind)
+        assertEquals(ApprovalKeyKind.ENCLAVE, state.requests[0].kind)
+        assertEquals(null, state.requests[0].device)
+        assertEquals(null, state.requests[0].subject)
+        assertEquals(listOf(ApprovalKeyKind.ENCLAVE), state.kinds)
+        assertTrue(state.attachRequests.isEmpty())
+        assertTrue(state.hasActiveKey)
+    }
+
+    @Test
+    fun aPasskeyAloneIsNoActiveKey() {
+        val state = ApprovalKeysState(
+            true, "j",
+            listOf(
+                ApprovalKeyDTO("aa", name = "gone", deviceID = null, revokedAt = Instant.EPOCH),
+                ApprovalKeyDTO("bb", name = "laptop", deviceID = 21, kind = ApprovalKeyKind.PASSKEY),
+                // A kind a later journal adds is a lower kind too.
+                ApprovalKeyDTO("cc", name = "later", deviceID = 22, kind = ApprovalKeyKind("later")),
+            ),
+        )
+        assertEquals(false, state.hasActiveKey)
+    }
+
+    @Test
+    fun approvingAMoveAndConfirmingPostTheApproval() = runBlocking {
+        server.enqueue(json(200, """{"key":{"key_id":"ef","name":"laptop","device_id":21,"kind":"passkey","created_at":1}}"""))
+        api().approveAttachRequest("ar_1", approval)
+        var sent = server.takeRequest()
+        assertEquals("/approval-keys/attach-requests/ar_1/approve", sent.path)
+        assertEquals("POST", sent.method)
+        assertEquals(
+            "sig",
+            parseJsonObjectOrNull(sent.body.readUtf8())!!.objectOrNull("approval")!!.stringOrNull("signature"),
+        )
+        server.enqueue(json(200, """{"key":{"key_id":"ef","name":"laptop","device_id":21,"kind":"passkey","created_at":1}}"""))
+        api().confirmApprovalKey("ef", approval)
+        sent = server.takeRequest()
+        assertEquals("/approval-keys/ef/confirm", sent.path)
+        assertEquals(
+            "{\"v\":1}",
+            parseJsonObjectOrNull(sent.body.readUtf8())!!.objectOrNull("approval")!!.stringOrNull("statement"),
+        )
+        // A refusal comes back as one, never as done.
+        server.enqueue(json(404, """{"error":"not_found"}"""))
+        try {
+            api().approveAttachRequest("ar_gone", approval)
+            fail("expected a throw")
+        } catch (e: JournalApiError.NotFound) {
+            // expected
+        }
+    }
+
+    @Test
     fun aMalformedKeyListIsNeverReadAsNoKeys() = runBlocking {
         for (body in listOf("""{"enabled":true,"journal":"j"}""", """{"enabled":true,"keys":[{"name":"no id"}]}""")) {
             server.enqueue(json(200, body))

@@ -67,11 +67,12 @@ class ApprovalKeySetUpPrompt(
             else -> false
         }
 
-        /// A live key of the account's other than this device's own (an
-        /// invalidated key is still listed as live, but cannot sign).
+        /// A live app key of the account's other than this device's own (an
+        /// invalidated key is still listed as live, but cannot sign). A
+        /// passkey does not count: it cannot add a key.
         fun otherLiveKey(center: ApprovalCenter): Boolean {
             val mine = center.deviceKeyID.value
-            return center.state.value?.keys?.any { it.isLive && it.keyID != mine } ?: false
+            return center.state.value?.keys?.any { it.isLive && it.isEnclave && it.keyID != mine } ?: false
         }
 
         /// Not Now hides the card for two weeks.

@@ -19,6 +19,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -190,5 +191,101 @@ class ApprovalStatementTest {
             ApprovalRequest(ApprovalStatement.Kind.Account, ApprovalSubjects.enrolKey("k"), "Add").subjectLines,
         )
         assertEquals(mapOf("op" to "clear_panic", "since" to "1789000000000"), ApprovalSubjects.clearPanic(1_789_000_000_000))
+    }
+
+    // MARK: Passkey subjects
+
+    private val passkeySubject = mapOf(
+        "op" to "enrol_key", "key_id" to "k", "kind" to "passkey", "rp_id" to "chat.example",
+        "origin" to "https://chat.example", "credential_id_sha256" to "0a".repeat(32), "name" to "Work laptop",
+        "synced" to "false",
+    )
+
+    private fun enrolment(published: ApprovalSubject?, origin: String? = "https://chat.example", rpID: String? = "chat.example",
+                          synced: Boolean? = false, name: String = "Work laptop") =
+        ApprovalSubjects.passkeyEnrolment(published, "k", name, origin, rpID, synced)
+
+    @Test
+    fun aPasskeyEnrolmentIsSignedOnlyWhenThePublishedSubjectSaysWhatIsShown() {
+        assertEquals(passkeySubject, enrolment(passkeySubject))
+        // The journal's own published form for a synced one.
+        val synced = passkeySubject + ("synced" to "true")
+        assertEquals(synced, enrolment(synced, synced = true))
+        val refused = mapOf(
+            "another key" to passkeySubject + ("key_id" to "other"),
+            "another origin" to passkeySubject + ("origin" to "https://evil.example"),
+            "another rp id" to passkeySubject + ("rp_id" to "example"),
+            "another name" to passkeySubject + ("name" to "Phone"),
+            "synced, shown as device only" to passkeySubject + ("synced" to "true"),
+            "no synced member" to passkeySubject - "synced",
+            "an extra member" to passkeySubject + ("extra" to "1"),
+            "an enclave kind" to passkeySubject + ("kind" to "enclave"),
+            "another op" to passkeySubject + ("op" to "revoke_key"),
+            "the short form" to mapOf("op" to "enrol_key", "key_id" to "k"),
+            "a hash that is not one" to passkeySubject + ("credential_id_sha256" to "x"),
+            "an upper-case hash" to passkeySubject + ("credential_id_sha256" to "0A".repeat(32)),
+            "no hash" to passkeySubject - "credential_id_sha256",
+        )
+        for ((label, subject) in refused) assertNull(label, enrolment(subject))
+        assertNull("nothing published", enrolment(null))
+        assertNull("no origin on the request", enrolment(passkeySubject, origin = null))
+        assertNull("no rp id on the request", enrolment(passkeySubject, rpID = null))
+        assertNull("storage unknown", enrolment(passkeySubject, synced = null))
+    }
+
+    @Test
+    fun theRelyingPartyMustBeTheOriginsOwnHost() {
+        // A parent domain, or a subject and request that agree on a pair
+        // that does not belong together, is never signed.
+        val parent = passkeySubject + ("rp_id" to "example") + ("origin" to "https://chat.example")
+        assertNull(enrolment(parent, rpID = "example"))
+        val other = passkeySubject + ("rp_id" to "chat.example") + ("origin" to "https://evil.example")
+        assertNull(enrolment(other, origin = "https://evil.example"))
+    }
+
+    @Test
+    fun onlyAnExactWebOriginHasAHost() {
+        assertEquals("chat.example", ApprovalSubjects.webOriginHost("https://chat.example"))
+        assertEquals("chat.example", ApprovalSubjects.webOriginHost("https://chat.example:8443"))
+        assertEquals("localhost", ApprovalSubjects.webOriginHost("http://localhost:5173"))
+        assertEquals("127.0.0.1", ApprovalSubjects.webOriginHost("http://127.0.0.1:5173"))
+        for (bad in listOf(
+            "http://chat.example", "https://chat.example/", "https://chat.example/path", "https://chat.example?x=1",
+            "https://chat.example#f", "https://user@chat.example", "https://chat.example@evil.example",
+            "https://Chat.example", "HTTPS://chat.example", "https://chat.example:443", "http://localhost:80",
+            "https://chat.example:", "https://", "chat.example", "ftp://chat.example", "https://chät.example",
+            "https://chat.example evil", "",
+        )) assertNull(bad, ApprovalSubjects.webOriginHost(bad))
+    }
+
+    @Test
+    fun aValueOverTheLimitIsSignedAsItsHashLikeTheJournal() {
+        val long = "n".repeat(201)
+        assertEquals(
+            mapOf("op" to "enrol_key", "name_sha256" to ApprovalSubjects.sha256(long)),
+            ApprovalSubjects.bounded(mapOf("op" to "enrol_key", "name" to long)),
+        )
+        assertEquals(mapOf("name" to "n".repeat(200)), ApprovalSubjects.bounded(mapOf("name" to "n".repeat(200))))
+    }
+
+    @Test
+    fun anAppKeysEnrolmentTakesNoSubjectOrTheShortForm() {
+        val short = mapOf("op" to "enrol_key", "key_id" to "k")
+        assertEquals(short, ApprovalSubjects.enclaveEnrolment(null, "k"))
+        assertEquals(short, ApprovalSubjects.enclaveEnrolment(short, "k"))
+        assertNull(ApprovalSubjects.enclaveEnrolment(mapOf("op" to "enrol_key", "key_id" to "other"), "k"))
+        assertNull(ApprovalSubjects.enclaveEnrolment(short + ("kind" to "passkey"), "k"))
+    }
+
+    @Test
+    fun aPasskeyMoveNamesTheKeyAndTheDevice() {
+        val subject = mapOf("op" to "attach_key", "key_id" to "k", "device" to "21")
+        assertEquals(subject, ApprovalSubjects.passkeyAttach(subject, "k", 21))
+        assertNull(ApprovalSubjects.passkeyAttach(subject, "k", 22))
+        assertNull(ApprovalSubjects.passkeyAttach(subject, "other", 21))
+        assertNull(ApprovalSubjects.passkeyAttach(mapOf("op" to "attach_key", "key_id" to "k"), "k", 21))
+        assertNull(ApprovalSubjects.passkeyAttach(subject + ("extra" to "1"), "k", 21))
+        assertNull(ApprovalSubjects.passkeyAttach(null, "k", 21))
+        assertEquals(mapOf("op" to "confirm_key", "key_id" to "k"), ApprovalSubjects.confirmKey("k"))
     }
 }

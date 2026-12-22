@@ -1,9 +1,11 @@
 package chat.matron.android.viewmodels
 
 import chat.matron.android.journal.JournalApiError
+import chat.matron.android.journal.approvals.ApprovalKeyAttachRequestDTO
 import chat.matron.android.journal.approvals.ApprovalKeyDTO
 import chat.matron.android.journal.approvals.ApprovalKeyEncoding
 import chat.matron.android.journal.approvals.ApprovalKeyError
+import chat.matron.android.journal.approvals.ApprovalKeyKind
 import chat.matron.android.journal.approvals.ApprovalKeyRequestDTO
 import chat.matron.android.journal.approvals.ApprovalKeysProviding
 import chat.matron.android.journal.approvals.ApprovalKeysState
@@ -36,6 +38,10 @@ class FakeApprovalJournal(
     var enabled = true
     val keys = mutableListOf<ApprovalKeyDTO>()
     val requests = mutableListOf<ApprovalKeyRequestDTO>()
+    val attachRequests = mutableListOf<ApprovalKeyAttachRequestDTO>()
+    /// The ids of the attach requests approved, and the passkeys confirmed.
+    val approvedAttaches = mutableListOf<String>()
+    val confirmed = mutableListOf<String>()
     private val issued = mutableSetOf<String>()
     private var nonceCount = 0
     /// Every approval the fake accepted, in order.
@@ -52,7 +58,10 @@ class FakeApprovalJournal(
         val n = ++keysReads
         onKeysRead?.invoke(n)
         keysReadError?.let { throw it }
-        return ApprovalKeysState(enabled, if (enabled) journal else null, keys.toList(), requests.toList())
+        return ApprovalKeysState(
+            enabled, if (enabled) journal else null, keys.toList(), requests.toList(), attachRequests.toList(),
+            listOf(ApprovalKeyKind.ENCLAVE, ApprovalKeyKind.PASSKEY),
+        )
     }
 
     /// After the next attach, the following nonce request fails once.
@@ -97,10 +106,32 @@ class FakeApprovalJournal(
 
     override suspend fun approveApprovalKeyRequest(id: String, approval: SignedApproval): ApprovalKeyDTO {
         val request = requests.firstOrNull { it.id == id } ?: throw JournalApiError.NotFound
-        check(approval, "account", mapOf("op" to "enrol_key", "key_id" to request.keyID))
+        // The journal takes exactly the subject it published; before kinds,
+        // the short form.
+        check(approval, "account", request.subject ?: mapOf("op" to "enrol_key", "key_id" to request.keyID))
         requests.remove(request)
-        return ApprovalKeyDTO(request.keyID, pendingPublicKeys.remove(id) ?: "", request.name, requestDevices.remove(id), ApprovalKeyDTO.EnrolledVia.DEVICE)
-            .also { keys += it }
+        return ApprovalKeyDTO(
+            request.keyID, pendingPublicKeys.remove(id) ?: "", request.name, requestDevices.remove(id) ?: request.device?.id,
+            ApprovalKeyDTO.EnrolledVia.DEVICE, kind = request.kind, origin = request.origin, rpID = request.rpID,
+            synced = request.synced ?: false,
+        ).also { keys += it }
+    }
+
+    override suspend fun approveAttachRequest(id: String, approval: SignedApproval) {
+        val request = attachRequests.firstOrNull { it.id == id } ?: throw JournalApiError.NotFound
+        check(approval, "account", mapOf("op" to "attach_key", "key_id" to request.keyID, "device" to request.device.id.toString()))
+        attachRequests.remove(request)
+        val i = keys.indexOfFirst { it.keyID == request.keyID }
+        keys[i] = keys[i].copy(deviceID = request.device.id)
+        approvedAttaches += id
+    }
+
+    override suspend fun confirmApprovalKey(keyID: String, approval: SignedApproval) {
+        check(approval, "account", mapOf("op" to "confirm_key", "key_id" to keyID))
+        val i = keys.indexOfFirst { it.keyID == keyID && it.isLive && it.isPasskey && it.isSuspended }
+        if (i < 0) throw JournalApiError.NotFound
+        keys[i] = keys[i].copy(suspendedAt = null)
+        confirmed += keyID
     }
 
     override suspend fun revokeApprovalKey(keyID: String, approval: SignedApproval) {

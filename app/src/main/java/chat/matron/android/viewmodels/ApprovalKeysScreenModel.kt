@@ -1,6 +1,8 @@
 package chat.matron.android.viewmodels
 
+import chat.matron.android.journal.approvals.ApprovalKeyAttachRequestDTO
 import chat.matron.android.journal.approvals.ApprovalKeyDTO
+import chat.matron.android.journal.approvals.ApprovalKeyDevice
 import chat.matron.android.journal.approvals.ApprovalKeyFailure
 import chat.matron.android.journal.approvals.ApprovalKeyRequestDTO
 import chat.matron.android.journal.approvals.ApprovalKeysState
@@ -33,6 +35,8 @@ class ApprovalKeysScreenModel(
         val state: String?,
     ) {
         val isLive: Boolean get() = key.isLive
+        /// A suspended passkey, which an app key may keep (Keep…) or remove.
+        val isSuspended: Boolean get() = key.isLive && key.isSuspended
     }
 
     /// The form in front of the screen.
@@ -44,6 +48,8 @@ class ApprovalKeysScreenModel(
     }
 
     private val dateFormatter = DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).withLocale(locale).withZone(zone)
+    private val dateTimeFormatter =
+        DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.SHORT).withLocale(locale).withZone(zone)
 
     private val _form = MutableStateFlow<Form?>(null)
     val form: StateFlow<Form?> = _form.asStateFlow()
@@ -146,7 +152,8 @@ class ApprovalKeysScreenModel(
     val needsAttention: Boolean
         get() = when (status) {
             Status.NeedsAttach, Status.Revoked, Status.Invalidated, Status.NoDeviceKey, Status.NoAccountKey -> true
-            else -> requests.isNotEmpty() && center.canSign
+            else -> center.canSign &&
+                (requests.isNotEmpty() || attachRequests.isNotEmpty() || passkeyRows.any { it.isSuspended })
         }
 
     // MARK: Lists
@@ -156,20 +163,69 @@ class ApprovalKeysScreenModel(
         // to approve.
         get() = (center.state.value?.requests ?: emptyList()).filter { it.keyID != center.deviceKeyID.value }
 
+    /// Browsers waiting for one of the account's passkeys to move to them,
+    /// each under the name and origin the account lists for that passkey.
+    /// One for a key that is not a live passkey of the account is not shown.
+    val attachRequests: List<ApprovalKeyAttachRequestDTO>
+        get() = (center.state.value?.attachRequests ?: emptyList()).mapNotNull(center::attachRequestAsListed)
+
+    /// "Asked from Chrome · Web browser · signed in 22 Dec 2026, 10:02".
+    fun deviceLine(device: ApprovalKeyDevice?): String? = device?.let { "Asked from " + it.line(dateTimeFormatter) }
+
+    /// What a passkey is for and where it lives:
+    /// "Passkey for https://chat.example · synced passkey".
+    fun passkeyLine(origin: String?, synced: Boolean?): String =
+        "Passkey for ${origin ?: "an unknown origin"} · " + when (synced) {
+            true -> "synced passkey"
+            false -> "this device only"
+            null -> "unknown storage"
+        }
+
+    /// The app keys, oldest first.
     val rows: List<KeyRow> get() = rows(center.state.value)
 
-    fun rows(state: ApprovalKeysState?): List<KeyRow> = (state?.keys ?: emptyList()).map { key ->
-        val how = when (key.enrolledVia) {
-            ApprovalKeyDTO.EnrolledVia.PASSWORD -> "Added with password and code"
-            ApprovalKeyDTO.EnrolledVia.DEVICE -> "Approved from another device"
-            null -> "Added"
+    /// The passkeys: a lower kind, listed after the app keys.
+    val passkeyRows: List<KeyRow> get() = passkeyRows(center.state.value)
+
+    fun rows(state: ApprovalKeysState?): List<KeyRow> = keyRows(state, passkeys = false)
+
+    fun passkeyRows(state: ApprovalKeysState?): List<KeyRow> = keyRows(state, passkeys = true)
+
+    /// Any kind other than an app key is listed with the passkeys, as a
+    /// lower kind.
+    private fun keyRows(state: ApprovalKeysState?, passkeys: Boolean): List<KeyRow> =
+        (state?.keys ?: emptyList()).filter { !it.isEnclave == passkeys }.map { key ->
+            val how = when {
+                key.isPasskey -> passkeyLine(key.origin, key.synced)
+                key.enrolledVia == ApprovalKeyDTO.EnrolledVia.PASSWORD -> "Added with password and code"
+                key.enrolledVia == ApprovalKeyDTO.EnrolledVia.DEVICE -> "Approved from another device"
+                else -> "Added"
+            }
+            val rowState = when {
+                key.revokedAt != null -> "Removed ${dateFormatter.format(key.revokedAt)}"
+                key.isSuspended -> SUSPENDED_NOTE
+                key.deviceID == null ->
+                    if (key.isPasskey) "Not attached to a browser sign-in" else "Not attached to a signed-in device"
+                else -> null
+            }
+            KeyRow(key, key.keyID == center.deviceKeyID.value, "$how · ${dateFormatter.format(key.createdAt)}", rowState)
         }
-        val state = when {
-            key.revokedAt != null -> "Removed ${dateFormatter.format(key.revokedAt)}"
-            key.deviceID == null -> "Not attached to a signed-in device"
-            else -> null
+
+    /// "Remove the approval key Pixel?" / "Remove the passkey Work laptop?".
+    fun removalTitle(key: ApprovalKeyDTO): String =
+        if (key.isPasskey) "Remove the passkey ${key.name}?" else "Remove the approval key ${key.name}?"
+
+    /// The confirmation's words for removing [key]. Removing the account's
+    /// last app key removes every passkey too, and says which.
+    fun removalMessage(key: ApprovalKeyDTO): String {
+        var message = "It will no longer approve anything, and can't be added back."
+        if (key.isEnclave) message += " Boxes that pin it keep trusting it until their key file is changed."
+        val passkeys = center.passkeysRemoved(key)
+        if (passkeys.isNotEmpty()) {
+            message += "\n\nIt's the last app key on the account, so these passkeys are removed with it: " +
+                passkeys.joinToString(", ") { "${it.name.ifEmpty { "Passkey" }} (${grouped(it.fingerprint)})" } + "."
         }
-        KeyRow(key, key.keyID == center.deviceKeyID.value, "$how · ${dateFormatter.format(key.createdAt)}", state)
+        return message
     }
 
     // MARK: Actions
@@ -239,6 +295,16 @@ class ApprovalKeysScreenModel(
         perform { center.attach() }
     }
 
+    /// Lets a passkey move to the browser sign-in that asked.
+    suspend fun approve(request: ApprovalKeyAttachRequestDTO) {
+        perform { center.approveAttach(request) }
+    }
+
+    /// Keeps a suspended passkey.
+    suspend fun confirm(key: ApprovalKeyDTO) {
+        perform { center.confirmPasskey(key) }
+    }
+
     private suspend fun perform(work: suspend () -> Unit): Boolean {
         if (_isBusy.value) return false
         _isBusy.value = true
@@ -269,6 +335,11 @@ class ApprovalKeysScreenModel(
             "fingerprint or face check. A stolen password or session can't approve them."
         const val PINNING_NOTE = "A protected box trusts only the keys pinned on it. Pin a key from the fingerprint its own " +
             "device shows here, never from this list alone."
+
+        const val PASSKEYS_NOTE = "A passkey lets a web browser approve step-up questions. It is a lower kind of key: it " +
+            "can't add keys, approve consent or change the account, and it only exists while an app key stands behind it."
+        const val SUSPENDED_NOTE = "Suspended: its signature counter went backwards, which can mean it was copied. " +
+            "Keep it or remove it."
 
         /// "7734f909" → "7734 f909", so two devices' are easy to compare by eye.
         fun grouped(fingerprint: String): String =
