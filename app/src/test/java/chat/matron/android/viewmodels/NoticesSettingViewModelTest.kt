@@ -42,13 +42,13 @@ class NoticesSettingViewModelTest {
     fun loadsThenSavesThroughPatch() = runBlocking {
         val api = Api(); val frames = MutableSharedFlow<UserSettings>()
         val vm = NoticesSettingViewModel(api, { frames }, this)
-        assertEquals(NoticesSettingViewModel.State.Loading, vm.state.value)
+        assertEquals(JournalSettingViewModel.State.Loading, vm.state.value)
         vm.start()
-        waitUntil { vm.state.value is NoticesSettingViewModel.State.Loaded }
-        assertEquals(NoticesSettingViewModel.State.Loaded(true), vm.state.value)
+        waitUntil { vm.state.value is JournalSettingViewModel.State.Loaded }
+        assertEquals(JournalSettingViewModel.State.Loaded(true), vm.state.value)
         vm.setNotices(false)
         assertEquals(listOf(false), api.patches)
-        assertEquals(NoticesSettingViewModel.State.Loaded(false), vm.state.value)
+        assertEquals(JournalSettingViewModel.State.Loaded(false), vm.state.value)
         vm.setNotices(false)
         assertEquals("no change, no request", 1, api.patches.size)
         vm.stop()
@@ -60,7 +60,7 @@ class NoticesSettingViewModelTest {
         val vm = NoticesSettingViewModel(api, { MutableSharedFlow() }, this)
         vm.load()
         vm.setNotices(false)
-        assertEquals(NoticesSettingViewModel.State.Loaded(true), vm.state.value)
+        assertEquals(JournalSettingViewModel.State.Loaded(true), vm.state.value)
         assertNotNull(vm.error.value)
         assertFalse(vm.isSaving.value)
     }
@@ -70,7 +70,7 @@ class NoticesSettingViewModelTest {
         val api = Api().apply { getError = JournalApiError.NotFound }
         val vm = NoticesSettingViewModel(api, { MutableSharedFlow() }, this)
         vm.load()
-        assertEquals(NoticesSettingViewModel.State.Unsupported, vm.state.value)
+        assertEquals(JournalSettingViewModel.State.Unsupported, vm.state.value)
         vm.setNotices(false)
         assertEquals("nothing to save on a journal without the route", emptyList<Boolean>(), api.patches)
     }
@@ -80,10 +80,10 @@ class NoticesSettingViewModelTest {
         val api = Api(); val frames = MutableSharedFlow<UserSettings>()
         val vm = NoticesSettingViewModel(api, { frames }, this)
         vm.start()
-        waitUntil { vm.state.value is NoticesSettingViewModel.State.Loaded && frames.subscriptionCount.value == 1 }
+        waitUntil { vm.state.value is JournalSettingViewModel.State.Loaded && frames.subscriptionCount.value == 1 }
         frames.emit(UserSettings(notices = false))
-        waitUntil { vm.state.value == NoticesSettingViewModel.State.Loaded(false) }
-        assertEquals("changed on another device", NoticesSettingViewModel.State.Loaded(false), vm.state.value)
+        waitUntil { vm.state.value == JournalSettingViewModel.State.Loaded(false) }
+        assertEquals("changed on another device", JournalSettingViewModel.State.Loaded(false), vm.state.value)
         assertNull(vm.error.value)
         vm.stop()
     }
@@ -104,10 +104,10 @@ class NoticesSettingViewModelTest {
         api.getStarted.await()
         waitUntil { frames.subscriptionCount.value == 1 }
         frames.emit(UserSettings(notices = false))
-        waitUntil { vm.state.value == NoticesSettingViewModel.State.Loaded(false) }
+        waitUntil { vm.state.value == JournalSettingViewModel.State.Loaded(false) }
         answer.complete(Result.success(UserSettings(notices = true)))
         repeat(10) { yield() } // let the GET's continuation run
-        assertEquals("the GET started before the frame", NoticesSettingViewModel.State.Loaded(false), vm.state.value)
+        assertEquals("the GET started before the frame", JournalSettingViewModel.State.Loaded(false), vm.state.value)
         vm.stop()
     }
 
@@ -121,7 +121,7 @@ class NoticesSettingViewModelTest {
         vm.apply(UserSettings(notices = true))
         answer.complete(Result.failure(JournalApiError.NotFound))
         load.join()
-        assertEquals(NoticesSettingViewModel.State.Loaded(true), vm.state.value)
+        assertEquals(JournalSettingViewModel.State.Loaded(true), vm.state.value)
     }
 
     @Test
@@ -134,7 +134,7 @@ class NoticesSettingViewModelTest {
         api.getStarted.await()
         answer.complete(Result.success(UserSettings(notices = true)))
         load.join()
-        assertEquals(NoticesSettingViewModel.State.Loaded(true), vm.state.value)
+        assertEquals(JournalSettingViewModel.State.Loaded(true), vm.state.value)
     }
 
     /// The PATCH answers only when released.
@@ -157,7 +157,7 @@ class NoticesSettingViewModelTest {
         vm.apply(UserSettings(notices = true)) // changed back on another device meanwhile
         answer.complete(Result.success(UserSettings(notices = false)))
         save.join()
-        assertEquals(NoticesSettingViewModel.State.Loaded(true), vm.state.value)
+        assertEquals(JournalSettingViewModel.State.Loaded(true), vm.state.value)
         assertFalse(vm.isSaving.value)
     }
 
@@ -172,7 +172,7 @@ class NoticesSettingViewModelTest {
         vm.apply(UserSettings(notices = false)) // the journal's own frame for this change
         answer.complete(Result.failure(JournalApiError.Transport("response lost")))
         save.join()
-        assertEquals("the frame already confirmed it", NoticesSettingViewModel.State.Loaded(false), vm.state.value)
+        assertEquals("the frame already confirmed it", JournalSettingViewModel.State.Loaded(false), vm.state.value)
         assertNull(vm.error.value)
     }
 }

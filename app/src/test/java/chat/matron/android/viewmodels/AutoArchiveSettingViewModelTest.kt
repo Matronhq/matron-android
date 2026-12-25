@@ -49,21 +49,21 @@ class AutoArchiveSettingViewModelTest {
         val api = Api()
         val vm = AutoArchiveSettingViewModel(api, { MutableSharedFlow() }, this)
         vm.load()
-        assertEquals(AutoArchiveSettingViewModel.State.Loaded(30), vm.state.value)
+        assertEquals(JournalSettingViewModel.State.Loaded(30), vm.state.value)
         vm.setDays(90)
         assertEquals(listOf(90), api.patches)
-        assertEquals(AutoArchiveSettingViewModel.State.Loaded(90), vm.state.value)
+        assertEquals(JournalSettingViewModel.State.Loaded(90), vm.state.value)
 
         val older = AutoArchiveSettingViewModel(Api(UserSettings(notices = true)), { MutableSharedFlow() }, this)
         older.load()
-        assertEquals(AutoArchiveSettingViewModel.State.Unsupported, older.state.value)
+        assertEquals(JournalSettingViewModel.State.Unsupported, older.state.value)
         val noRoute = object : UserSettingsProviding {
             override suspend fun settings(): UserSettings = throw JournalApiError.NotFound
             override suspend fun updateSettings(notices: Boolean): UserSettings = throw JournalApiError.NotFound
         }
         val none = AutoArchiveSettingViewModel(noRoute, { MutableSharedFlow() }, this)
         none.load()
-        assertEquals(AutoArchiveSettingViewModel.State.Unsupported, none.state.value)
+        assertEquals(JournalSettingViewModel.State.Unsupported, none.state.value)
     }
 
     @Test
@@ -76,14 +76,14 @@ class AutoArchiveSettingViewModelTest {
         val second = launch { vm.setDays(90) }
         yield()
         assertEquals("the second waits for the first", listOf(14), api.patches)
-        assertEquals(AutoArchiveSettingViewModel.State.Loaded(90), vm.state.value)
+        assertEquals(JournalSettingViewModel.State.Loaded(90), vm.state.value)
         api.answers.removeFirst().complete(Result.success(Unit))
         first.join()
         waitFor { api.answers.size == 1 }
         assertEquals(listOf(14, 90), api.patches)
         api.answers.removeFirst().complete(Result.failure(JournalApiError.Transport("offline")))
         second.join()
-        assertEquals("back to what the journal confirmed", AutoArchiveSettingViewModel.State.Loaded(14), vm.state.value)
+        assertEquals("back to what the journal confirmed", JournalSettingViewModel.State.Loaded(14), vm.state.value)
         assertEquals("Couldn't save the setting: Couldn't reach the server — offline", vm.error.value)
     }
 
@@ -95,17 +95,17 @@ class AutoArchiveSettingViewModelTest {
         val save = launch { vm.setDays(90) }
         waitFor { api.answers.size == 1 }
         vm.apply(UserSettings(notices = false))
-        assertEquals(AutoArchiveSettingViewModel.State.Loaded(90), vm.state.value)
+        assertEquals(JournalSettingViewModel.State.Loaded(90), vm.state.value)
         api.answers.removeFirst().complete(Result.failure(JournalApiError.Transport("offline")))
         save.join()
-        assertEquals("a notices-only frame did not stop the rollback", AutoArchiveSettingViewModel.State.Loaded(30), vm.state.value)
+        assertEquals("a notices-only frame did not stop the rollback", JournalSettingViewModel.State.Loaded(30), vm.state.value)
 
         val again = launch { vm.setDays(14) }
         waitFor { api.answers.size == 1 }
         vm.apply(UserSettings(notices = true, autoArchiveDays = 0)) // another device's change
         api.answers.removeFirst().complete(Result.failure(JournalApiError.Transport("offline")))
         again.join()
-        assertEquals("the journal's newer value stands", AutoArchiveSettingViewModel.State.Loaded(0), vm.state.value)
+        assertEquals("the journal's newer value stands", JournalSettingViewModel.State.Loaded(0), vm.state.value)
         assertNull(vm.error.value)
     }
 }
