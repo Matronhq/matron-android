@@ -783,8 +783,7 @@ private fun SignedInApp(
         BoxesViewModel(deps.boxesService(session), KeyValueBoxCapacityCache(session.userID, deps.preferences))
     }
     var showCoordinatorChooser by remember { mutableStateOf(false) }
-    // The tab whose "Go to number" button opened the dialog: the target is
-    // pushed on THAT tab's stack where the tab can host it.
+    // Resolves a typed or linked `#N` for the Search tab and tracker links.
     val goToResolver = remember(session.userID, shell) { deps.goToNumberResolver(session) { shell.missionsSupported } }
 
     // Shareable tracker links (`https://<journal>/u/<user>/<num>`), tapped
