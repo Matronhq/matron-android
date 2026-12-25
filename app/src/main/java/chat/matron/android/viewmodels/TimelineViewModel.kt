@@ -523,10 +523,6 @@ class TimelineViewModel(
         }
     }
 
-    fun loadListInBackground(place: TimelinePlace) {
-        scope.launch { loadList(place) }
-    }
-
     suspend fun loadMoreFinished() {
         val before = finishedNextBefore ?: return
         // Until the list is read again after a refresh, its cursor is the

@@ -10,7 +10,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import java.time.DayOfWeek
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -58,9 +57,6 @@ object DateSeparatorLabel {
     /// Some locales lower-case the weekday; the timeline wants it capitalised.
     private fun capitalizeWeekday(name: String): String =
         name.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.getDefault()) else it.toString() }
-
-    @Suppress("unused")
-    private val fullWeekdays = DayOfWeek.entries
 }
 
 /// Centred capsule label shown between message clusters from different days.

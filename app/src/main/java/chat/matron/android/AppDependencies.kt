@@ -1580,10 +1580,6 @@ class AppDependencies(
     @Synchronized
     fun hasLiveCore(session: UserSession): Boolean = cores.containsKey(session.signInKey)
 
-    /** The database file [session]'s stack has open, `null` in memory or without a stack. */
-    @Synchronized
-    fun openStoreFile(session: UserSession): File? = cores[session.signInKey]?.dbFile
-
     /**
      * Reports this session's handshake as refused, exactly as the sync
      * engine does when the server rejects the device's token.

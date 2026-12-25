@@ -130,15 +130,6 @@ fun MatronTheme(
     }
 }
 
-/// The chat timeline's cream backdrop — matron-web's
-/// `--matron-room-timeline-background` gradient. Drop behind the whole chat
-/// column so bubbles and the composer both sit on the same warm ground.
-@Composable
-fun timelineBackgroundBrush(): Brush {
-    val colors = LocalMatronColors.current
-    return Brush.verticalGradient(listOf(colors.timelineTop, colors.timelineBottom))
-}
-
 /// Fills its box with the timeline gradient.
 fun Modifier.matronTimelineBackground(colors: MatronColors): Modifier =
     this.background(Brush.verticalGradient(listOf(colors.timelineTop, colors.timelineBottom)))

@@ -1016,8 +1016,6 @@ class JournalStore(
         if (ids.isEmpty()) flowOf(emptySet())
         else conversationDao.knownIDsFlow(ids).map { it.toSet() }.distinctUntilChanged()
 
-    suspend fun itemsMaxUpdatedAt(): Instant? = itemDao.maxUpdatedAt()?.let(Instant::ofEpochMilli)
-
     /// Origin-convo-id → count of open items awaiting the user, live. Feeds
     /// `ChatSummary.needsUserCount` (apple #187): the journal has no such
     /// endpoint, so the badge is app-local and derived from the tracker
@@ -1441,11 +1439,6 @@ class JournalStore(
     /// first). The timeline renders these as pending/failed echoes; re-fires on
     /// enqueue, state change, and delivery-confirmed delete.
     fun outboxFlow(convoID: String): Flow<List<OutboxEntity>> = outboxDao.forConversationFlow(convoID)
-
-    /// Live stream of one conversation's TOC entries, newest first. Port of the
-    /// Apple `summaryEntriesStream(convoID:)` (ValueObservation → Room Flow).
-    fun summaryEntriesFlow(convoID: String): Flow<List<SummaryEntryEntity>> =
-        summaryEntryDao.forConversationFlow(convoID)
 
     // MARK: Background maintenance sweeps
 

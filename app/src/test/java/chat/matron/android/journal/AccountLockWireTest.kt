@@ -78,7 +78,7 @@ class AccountLockWireTest {
         try {
             val api = JournalApi(server.url("/").toString(), token = "t")
             server.enqueue(MockResponse().setResponseCode(200).setBody("""{"ok":true,"locked":false,"devices_revoked":2,"token":"new"}"""))
-            assertEquals(AccountUnlockResult("new", 2), api.unlockAccount(SignedApproval("s", "g")))
+            assertEquals(AccountUnlockResult("new"), api.unlockAccount(SignedApproval("s", "g")))
             val req = server.takeRequest()
             assertEquals("/panic/unlock", req.path)
             val approval = parseJsonObjectOrNull(req.body.readUtf8())!!.objectOrNull("approval")!!

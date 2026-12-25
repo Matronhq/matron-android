@@ -40,8 +40,6 @@ data class AccountUnlockResult(
     /// This device's new token. The old one stopped working when the account
     /// was unlocked: store this one before anything else.
     val token: String,
-    /// How many other devices the unlock signed out.
-    val devicesRevoked: Int,
 )
 
 /// 409 `not_locked`: the account is not locked (any more).
