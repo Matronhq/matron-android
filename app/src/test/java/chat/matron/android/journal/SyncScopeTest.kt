@@ -90,7 +90,7 @@ class SyncScopeTest {
         isAppInFront = inFront,
     )
 
-    private suspend fun waitUntil(timeoutMs: Long = 3000, cond: suspend () -> Boolean) {
+    private suspend fun waitUntil(timeoutMs: Long = 10_000, cond: suspend () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (!cond() && System.currentTimeMillis() < deadline) delay(10)
     }

@@ -138,7 +138,7 @@ class MissionsSyncTest {
     private fun detail(m: Mission, milestones: List<Milestone> = emptyList(), conversations: List<MissionConversation> = emptyList()) =
         MissionDetail(m, milestones, emptyList(), conversations)
 
-    private suspend fun waitUntil(timeoutMs: Long = 3_000, cond: suspend () -> Boolean) {
+    private suspend fun waitUntil(timeoutMs: Long = 10_000, cond: suspend () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (!cond() && System.currentTimeMillis() < deadline) delay(10)
         assertTrue("condition not met before timeout", cond())

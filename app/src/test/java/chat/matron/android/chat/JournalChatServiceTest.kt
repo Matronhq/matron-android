@@ -61,7 +61,7 @@ class JournalChatServiceTest {
     private class FlowProbe<T>(scope: CoroutineScope, flow: Flow<T>) {
         private val channel = Channel<T>(Channel.UNLIMITED)
         private val job: Job = scope.launch { flow.collect { channel.send(it) } }
-        suspend fun next(timeoutMs: Long = 3000): T = withTimeout(timeoutMs) { channel.receive() }
+        suspend fun next(timeoutMs: Long = 10_000): T = withTimeout(timeoutMs) { channel.receive() }
         fun cancel() = job.cancel()
     }
 

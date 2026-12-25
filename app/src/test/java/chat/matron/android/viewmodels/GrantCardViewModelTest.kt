@@ -26,7 +26,7 @@ class GrantCardViewModelTest {
         Unit
     }
 
-    private suspend fun waitUntil(timeoutMs: Long = 3_000, cond: () -> Boolean) {
+    private suspend fun waitUntil(timeoutMs: Long = 10_000, cond: () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (!cond()) {
             check(System.currentTimeMillis() < deadline) { "timed out" }

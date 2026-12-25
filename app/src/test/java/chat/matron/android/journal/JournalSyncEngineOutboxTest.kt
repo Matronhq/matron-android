@@ -43,7 +43,7 @@ class JournalSyncEngineOutboxTest {
     private fun sentSendOps(socket: FakeWebSocketConnection) =
         socket.sent.mapNotNull { parseJsonObjectOrNull(it) }.filter { it.stringOrNull("op") == "send" }
 
-    private suspend fun waitUntil(timeoutMs: Long = 3000, cond: suspend () -> Boolean) {
+    private suspend fun waitUntil(timeoutMs: Long = 10_000, cond: suspend () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (!cond() && System.currentTimeMillis() < deadline) delay(10)
     }

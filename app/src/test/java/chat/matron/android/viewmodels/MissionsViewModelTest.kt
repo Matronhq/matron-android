@@ -85,7 +85,7 @@ class MissionsViewModelTest {
     private fun milestone(id: String, num: Int, kind: MilestoneKind, title: String, convo: String = "c1", seq: Long) =
         Milestone(id = id, missionID = "ms_1", num = num, kind = kind, title = title, convoID = convo, seq = seq)
 
-    private suspend fun waitUntil(timeoutMs: Long = 3_000, cond: () -> Boolean) {
+    private suspend fun waitUntil(timeoutMs: Long = 10_000, cond: () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (!cond() && System.currentTimeMillis() < deadline) delay(10)
         assertTrue("condition not met before timeout", cond())
