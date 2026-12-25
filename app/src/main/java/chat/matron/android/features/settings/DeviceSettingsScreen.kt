@@ -46,6 +46,7 @@ import chat.matron.android.viewmodels.AppLockTimeout
 import chat.matron.android.viewmodels.DevicesProviding
 import chat.matron.android.viewmodels.CoordinatorConsentSettingViewModel
 import chat.matron.android.viewmodels.NewChatDefaultsStore
+import chat.matron.android.viewmodels.JournalSettingViewModel
 import chat.matron.android.viewmodels.NoticesSettingViewModel
 import chat.matron.android.viewmodels.TwoFactorSettingViewModel
 import chat.matron.android.viewmodels.AutoArchiveSettingViewModel
@@ -308,7 +309,7 @@ private fun NoticesSection(model: NoticesSettingViewModel) {
     val saving by model.isSaving.collectAsStateWithLifecycle()
     val error by model.error.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
-    val loaded = state as? NoticesSettingViewModel.State.Loaded ?: return
+    val loaded = state as? JournalSettingViewModel.State.Loaded ?: return
 
     SettingsSection("For you") {
         Row(
@@ -327,7 +328,7 @@ private fun NoticesSection(model: NoticesSettingViewModel) {
                 )
             }
             Switch(
-                checked = loaded.notices,
+                checked = loaded.value,
                 enabled = !saving,
                 onCheckedChange = { wanted -> scope.launch { model.setNotices(wanted) } },
             )
@@ -356,7 +357,7 @@ private fun AutoArchiveSection(model: AutoArchiveSettingViewModel) {
     val state by model.state.collectAsStateWithLifecycle()
     val error by model.error.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
-    val loaded = state as? AutoArchiveSettingViewModel.State.Loaded ?: return
+    val loaded = state as? JournalSettingViewModel.State.Loaded ?: return
     var menuOpen by remember { mutableStateOf(false) }
 
     SettingsSection("Archive") {
@@ -370,10 +371,10 @@ private fun AutoArchiveSection(model: AutoArchiveSettingViewModel) {
             Text(AutoArchiveSettingViewModel.TITLE, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
             Box {
                 TextButton(onClick = { menuOpen = true }, modifier = Modifier.testTag(AUTO_ARCHIVE_BUTTON_TAG)) {
-                    Text(AutoArchiveSettingViewModel.label(loaded.days))
+                    Text(AutoArchiveSettingViewModel.label(loaded.value))
                 }
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                    val choices = (AutoArchiveSettingViewModel.CHOICES + loaded.days).distinct().sorted()
+                    val choices = (AutoArchiveSettingViewModel.CHOICES + loaded.value).distinct().sorted()
                     for (days in choices) {
                         DropdownMenuItem(
                             text = { Text(AutoArchiveSettingViewModel.label(days)) },
