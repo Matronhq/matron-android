@@ -77,10 +77,9 @@ object SessionTag {
     /// every platform. Collisions are tolerated: the letter is an aid,
     /// the color and session short still disambiguate.
     ///
-    /// [overrides] (Settings → Devices → Tag Character, stored by
-    /// `BoxLetterOverrides`) replace the derived letter per box AFTER
-    /// derivation, so one override never shifts what the other boxes get
-    /// from the common-prefix strip.
+    /// [overrides] (Settings → Devices → Tag Character, held by the journal)
+    /// replace the derived letter per box AFTER derivation, so one override
+    /// never shifts what the other boxes get from the common-prefix strip.
     fun boxLetters(
         names: Map<Long, String>,
         overrides: Map<Long, String> = emptyMap(),

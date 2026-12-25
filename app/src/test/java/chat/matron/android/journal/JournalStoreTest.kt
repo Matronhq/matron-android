@@ -1104,16 +1104,6 @@ class JournalStoreTest {
         assertTrue(store.agentTags().isEmpty())
     }
 
-    /// The legacy-override migration seeds only rows with no letter, and only
-    /// for ids the roster knows.
-    @Test
-    fun seedAgentTagCharsFillsOnlyNullRowsForKnownIds() = runBlocking {
-        val store = makeStore()
-        store.replaceAgents(listOf(AgentDTO(7, "dev-y", tagChar = "Q"), AgentDTO(9, "dev-z")))
-        store.seedAgentTagChars(mapOf(7L to "X", 9L to "Z", 99L to "N"))
-        assertEquals(mapOf(7L to "Q", 9L to "Z"), store.agentTags())
-    }
-
     /// Names and tags reach the chat list together, in lockstep.
     @Test
     fun agentRosterFlowDeliversNamesAndTagsInLockstep() = runBlocking {

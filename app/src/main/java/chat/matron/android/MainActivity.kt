@@ -992,9 +992,6 @@ private fun SignedInApp(
     val rootSwipe = remember(shell) { Modifier.tabRootSwipe { dx, dy -> shell.swipeRoot(dx, dy) } }
 
     LaunchedEffect(session.userID) { chatListVM.start() }
-    // One-time push of legacy local tag letters up to the journal (apple
-    // #158); idempotent, and a no-op once the install carries none.
-    LaunchedEffect(session.userID) { deps.migrateBoxLetters(session) }
     LaunchedEffect(session.userID) {
         // Periodic background catch-up (journal + offline outbox flush) for
         // when the process is gone — the analog of iOS's BGAppRefresh.
