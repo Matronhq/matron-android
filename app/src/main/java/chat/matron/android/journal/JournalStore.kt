@@ -1342,19 +1342,6 @@ class JournalStore(
     suspend fun applyDeviceMeta(id: Long, name: String, tagChar: String?, tagCharKnown: Boolean) =
         agentDao.applyMeta(id, name, tagChar, tagCharKnown)
 
-    /// Fills tag letters for known ids whose row has none — the legacy local
-    /// override migration's seed, so the letter shows before the push's
-    /// `device_meta` echo lands. Only NULL rows are touched.
-    suspend fun seedAgentTagChars(tags: Map<Long, String>) {
-        db.withTransaction {
-            for (row in agentDao.all()) {
-                if (row.tagChar != null) continue
-                val tag = tags[row.id] ?: continue
-                agentDao.upsert(row.copy(tagChar = tag))
-            }
-        }
-    }
-
     /// id → journal-held tag character for every box that has one.
     suspend fun agentTags(): Map<Long, String> =
         agentDao.all().mapNotNull { row -> row.tagChar?.let { row.id to it } }.toMap()
