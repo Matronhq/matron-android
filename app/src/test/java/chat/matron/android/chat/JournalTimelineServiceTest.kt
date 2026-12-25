@@ -81,7 +81,7 @@ class JournalTimelineServiceTest {
     private fun ev(seq: Long, convo: String = "c1", sender: String = "agent:a", type: String = "text", payload: JsonObject) =
         JournalEvent(seq, convo, Instant.ofEpochMilli(seq * 1000), sender, type, payload)
 
-    private suspend fun waitUntil(timeoutMs: Long = 3000, predicate: suspend () -> Boolean) {
+    private suspend fun waitUntil(timeoutMs: Long = 10_000, predicate: suspend () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
             if (predicate()) return

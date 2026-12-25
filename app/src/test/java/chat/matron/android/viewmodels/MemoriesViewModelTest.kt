@@ -45,7 +45,7 @@ private class FakeMemoriesSync : MemoriesSyncing {
 }
 
 class MemoriesViewModelTest {
-    private suspend fun waitUntil(timeoutMs: Long = 3_000, cond: () -> Boolean) {
+    private suspend fun waitUntil(timeoutMs: Long = 10_000, cond: () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (!cond() && System.currentTimeMillis() < deadline) delay(10)
         assertTrue("condition not met before timeout", cond())

@@ -207,7 +207,7 @@ class ItemsSyncTest {
     private fun outboxRow(localID: String, itemID: String, body: String, createdAt: Long = 0) =
         ItemOutboxEntity(localID, itemID, ItemOutboxEntity.OP_COMMENT, """{"body":"$body","attachments":[]}""", createdAt, 0, null)
 
-    private suspend fun waitUntil(timeoutMs: Long = 3_000, cond: suspend () -> Boolean) {
+    private suspend fun waitUntil(timeoutMs: Long = 10_000, cond: suspend () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (!cond() && System.currentTimeMillis() < deadline) delay(10)
         assertTrue("condition not met before timeout", cond())

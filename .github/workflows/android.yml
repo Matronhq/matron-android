@@ -23,6 +23,15 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
+      # Robolectric downloads its Android jars from Maven Central the first
+      # time a test needs them. Keep them between runs, so a slow or refused
+      # download can't fail the unit tests.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: robolectric-
+
       - name: Build
         run: ./gradlew :app:assembleDebug
 
