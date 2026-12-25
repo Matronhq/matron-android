@@ -28,7 +28,7 @@ class SearchViewModel(
     /// list's own search.
     private val trackerSearch: (suspend (String) -> List<TrackerSearchHit>)? = null,
     /// "What is #N?" for a query that is a bare number — the same resolution
-    /// the "Go to number" dialog uses. `null` (the default) turns the number
+    /// tracker links use. `null` (the default) turns the number
     /// section off, e.g. where no journal session backs the search.
     private val numberLookup: (suspend (Int) -> NumberHit?)? = null,
 ) {

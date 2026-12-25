@@ -12,7 +12,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /// Where a shareable tracker link opens. The user's own numbers resolve
-/// exactly like "Go to number"; what the app has no page for goes to the
+/// exactly like a `#N` typed into search; what the app has no page for goes to the
 /// browser, and a number that will not open explains itself in place.
 class TrackerLinkRouterTest {
     private val base = "https://journal.example.com"

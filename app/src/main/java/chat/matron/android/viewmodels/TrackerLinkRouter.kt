@@ -7,12 +7,13 @@ import chat.matron.android.journal.TrackerLinkURL
 /// [TrackerLinkURL]) opens, whether it was tapped in a message or an item
 /// body or arrived from outside the app as an App Link.
 ///
-/// The user's own numbers go through the "Go to number" resolver, so a link
-/// and a typed `#N` cannot drift: the local store first, then the journal's
-/// `/lookup`, then whatever sync puts the target on this device. What this
-/// app has no page for leaves for the browser, where the web client shows
-/// it: another person's link (this app has no view of what others share),
-/// a project, and a link to another journal than the session's.
+/// The user's own numbers go through [GoToNumberResolver], as a `#N` typed
+/// into search does, so the two cannot drift: the local store first, then
+/// the journal's `/lookup`, then whatever sync puts the target on this
+/// device. What this app has no page for leaves for the browser, where the
+/// web client shows it: another person's link (this app has no view of what
+/// others share), a project, and a link to another journal than the
+/// session's.
 ///
 /// Pure apart from the resolver, so tests drive it with hand-rolled lambdas.
 class TrackerLinkRouter(
