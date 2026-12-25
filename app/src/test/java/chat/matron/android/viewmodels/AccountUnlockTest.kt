@@ -120,7 +120,7 @@ class AccountUnlockModelTest {
     @Test
     fun unlockSignsClearPanicOverTheLocksStartAndAdoptsTheNewToken() = runTest {
         frozen()
-        val api = Unlocking { AccountUnlockResult("new-token", 2) }
+        val api = Unlocking { AccountUnlockResult("new-token") }
         val model = model(api)
         val unlocking = async { model.unlock() }
         runCurrent()
@@ -144,7 +144,7 @@ class AccountUnlockModelTest {
     @Test
     fun cancellingLeavesTheLock() = runTest {
         frozen()
-        val api = Unlocking { AccountUnlockResult("x", 0) }
+        val api = Unlocking { AccountUnlockResult("x") }
         val model = model(api)
         val unlocking = async { model.unlock() }
         runCurrent()
@@ -175,7 +175,7 @@ class AccountUnlockModelTest {
     fun aTokenThatCouldNotBeSavedLeavesAWarning() = runTest {
         frozen()
         saves = false
-        val model = model(Unlocking { AccountUnlockResult("new", 0) })
+        val model = model(Unlocking { AccountUnlockResult("new") })
         val unlocking = async { model.unlock() }
         runCurrent(); center.confirm(); unlocking.await()
         assertEquals(AccountLockMonitor.UNSAVED_TOKEN_WARNING, monitor.warning.value)
@@ -185,7 +185,7 @@ class AccountUnlockModelTest {
     @Test
     fun withoutTheLocksStartNothingIsSigned() = runTest {
         center.refresh()
-        val model = model(Unlocking { AccountUnlockResult("x", 0) })
+        val model = model(Unlocking { AccountUnlockResult("x") })
         monitor.noteLockedBySocket(AccountLock(null, true))
         model.unlock()
         assertTrue(model.phase.value is AccountUnlockModel.Phase.Failed)
@@ -196,7 +196,7 @@ class AccountUnlockModelTest {
     fun anUnusableKeyIsAFailureNotACancel() = runTest {
         frozen()
         store.delete()
-        val model = model(Unlocking { AccountUnlockResult("x", 0) })
+        val model = model(Unlocking { AccountUnlockResult("x") })
         model.unlock()
         assertTrue(model.phase.value is AccountUnlockModel.Phase.Failed)
     }

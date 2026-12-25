@@ -380,9 +380,6 @@ interface SummaryEntryDao {
     @Query("SELECT * FROM summary_entry WHERE convo_id = :convoID ORDER BY seq DESC")
     suspend fun forConversation(convoID: String): List<SummaryEntryEntity>
 
-    @Query("SELECT * FROM summary_entry WHERE convo_id = :convoID ORDER BY seq DESC")
-    fun forConversationFlow(convoID: String): Flow<List<SummaryEntryEntity>>
-
     @Query("DELETE FROM summary_entry")
     suspend fun deleteAll()
 }
@@ -488,9 +485,6 @@ interface ItemDao {
 
     @Query("SELECT * FROM item WHERE origin_convo_id = :convoID ORDER BY rank, num")
     fun forConversationFlow(convoID: String): Flow<List<ItemEntity>>
-
-    @Query("SELECT MAX(updated_at) FROM item")
-    suspend fun maxUpdatedAt(): Long?
 
     /// Open items awaiting the user, counted per origin conversation — the
     /// chat-list rows' needs-you badge (apple #187). ONE grouped query for

@@ -672,7 +672,7 @@ class JournalApi(
         if (status == 409 && obj?.stringOrNull("error") == "not_locked") throw AccountNotLockedError()
         if (status != 200) throw error(status, data)
         val token = obj?.stringOrNull("token")?.takeIf { it.isNotEmpty() } ?: throw malformed("unlock")
-        return AccountUnlockResult(token, obj.intOrNull("devices_revoked") ?: 0)
+        return AccountUnlockResult(token)
     }
 
     private fun approvalKeyOf(obj: JsonObject): ApprovalKeyDTO =
