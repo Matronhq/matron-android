@@ -39,6 +39,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.NonRestartableComposable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -134,6 +135,7 @@ import chat.matron.android.features.pins.ChatPinMenu
 import chat.matron.android.features.pins.PinDialogsHost
 import chat.matron.android.features.pins.PinsController
 import chat.matron.android.features.pins.chatPinMenu
+import chat.matron.android.journal.TrackerSearchHit
 import chat.matron.android.journal.TrackerSearchKind
 import chat.matron.android.journal.NumberKind
 import chat.matron.android.journal.RelayApi
@@ -1067,6 +1069,104 @@ private fun SignedInApp(
         }
     }
 
+    /// A chat on [prefix]'s stack, wired the same wherever one shows, with
+    /// its header read from the list's summary (looked up once). Only the
+    /// Coordinator tab's root differs: no back control and no pin entries.
+    ///
+    /// Not restartable, so never skipped and with no scope of its own: the
+    /// summary and the locals it captures are read afresh each time the
+    /// destination that calls it recomposes, and a list change recomposes
+    /// that destination.
+    @Composable
+    @NonRestartableComposable
+    fun TabChatRoute(
+        convoID: String,
+        prefix: String,
+        onBack: () -> Unit,
+        showsBackButton: Boolean,
+        pinMenu: ChatPinMenu?,
+    ) {
+        val summary = summaryFor(convoID)
+        ChatRoute(
+            deps = deps,
+            session = session,
+            convoID = convoID,
+            vmCache = vmCache,
+            title = summary?.title ?: "",
+            boxName = summary?.boxName,
+            sessionShort = summary?.sessionShort,
+            boxShort = summary?.boxShort,
+            roomBoxNames = summary?.roomBoxNames ?: emptyList(),
+            roomBoxShorts = summary?.roomBoxShorts ?: emptyList(),
+            onBack = onBack,
+            showsBackButton = showsBackButton,
+            onOpenChild = { shell.pushChat(it) },
+            // Through the shell so the mirror sees a replace, not a push.
+            // The Coordinator root cannot be replaced: the sibling is
+            // pushed once, later switches replace it.
+            onSwitchTo = { sibling -> shell.switchSubChat(convoID, sibling) },
+            onOpenConversation = onOpenConversation,
+            onOpenItems = { nav.navigate("${prefix}items/$convoID") },
+            onOpenItem = { nav.pushItem(prefix, it) },
+            // The title tap and a milestone card push the mission page
+            // on THIS tab's stack (idempotent for the page already on top).
+            onOpenMission = { shell.pushMission(it) },
+            pinMenu = pinMenu,
+            onOpenProject = { shell.openProject(it) },
+        )
+    }
+
+    /// The search page, as the Search tab and as the page the chat list's
+    /// search button pushes. A chat or a message opens on Conversations and
+    /// a mission on its own tab; an item opens through [openItem], which is
+    /// where the two differ. Not restartable, like [TabChatRoute], so
+    /// `liveChats` is always the current list.
+    @Composable
+    @NonRestartableComposable
+    fun SearchRoute(
+        viewModel: SearchViewModel,
+        openItem: (String) -> Unit,
+        onBack: (() -> Unit)?,
+        onSelectTracker: (TrackerSearchHit) -> Unit = {},
+    ) {
+        SearchScreen(
+            viewModel = viewModel,
+            // A result REPLACES the Conversations path (the shell's
+            // openChat pops anything over the list, the pushed search
+            // page included).
+            onSelectChat = { chat -> shell.openChat(chat.id) },
+            onSelectMessage = { hit ->
+                // Arm the (cached) chat VM's in-conversation search
+                // with the query, then navigate: a cold VM parks the
+                // jump until its first snapshot lands (apple #172).
+                val query = viewModel.trimmedQuery
+                val (chatVM, _) = vmCache.viewModels(hit.roomID)
+                // sessionScope, not this route's composition scope:
+                // the navigation below cancels the latter before the
+                // query's first suspend (Bugbot, #56).
+                sessionScope.launch { chatVM.beginChatSearch(query) }
+                shell.openChat(hit.roomID)
+            },
+            // A number hit: the item opens through [openItem]; a mission
+            // or a milestone's mission opens on its own tab.
+            onSelectNumber = { hit ->
+                when (val opened = goToResolver.open(hit)) {
+                    is GoToNumberResolver.Opened.Message -> opened.text
+                    is GoToNumberResolver.Opened.Target -> {
+                        when (val target = opened.target) {
+                            is GoToTarget.Item -> openItem(target.itemID)
+                            is GoToTarget.Mission -> shell.openMission(target.missionID)
+                        }
+                        null
+                    }
+                }
+            },
+            onBack = onBack,
+            liveChats = allChats,
+            onSelectTracker = onSelectTracker,
+        )
+    }
+
     /// One chat / tasks / item-detail destination set per tab that hosts
     /// chats (Conversations, Coordinator), under the tab's route prefix.
     fun NavGraphBuilder.chatDestinations(tab: AppTab) {
@@ -1076,29 +1176,12 @@ private fun SignedInApp(
             arguments = listOf(navArgument("convoID") { type = NavType.StringType }),
         ) { entry ->
             val convoID = entry.arguments?.getString("convoID") ?: return@composable
-            ChatRoute(
-                deps = deps,
-                session = session,
+            TabChatRoute(
                 convoID = convoID,
-                vmCache = vmCache,
-                title = summaryFor(convoID)?.title ?: "",
-                boxName = summaryFor(convoID)?.boxName,
-                sessionShort = summaryFor(convoID)?.sessionShort,
-                boxShort = summaryFor(convoID)?.boxShort,
-                roomBoxNames = summaryFor(convoID)?.roomBoxNames ?: emptyList(),
-                roomBoxShorts = summaryFor(convoID)?.roomBoxShorts ?: emptyList(),
+                prefix = prefix,
                 onBack = { nav.popBackStack() },
-                onOpenChild = { shell.pushChat(it) },
-                // Through the shell so the mirror sees a replace, not a push.
-                onSwitchTo = { sibling -> shell.switchSubChat(convoID, sibling) },
-                onOpenConversation = onOpenConversation,
-                onOpenItems = { nav.navigate("${prefix}items/$convoID") },
-                onOpenItem = { nav.pushItem(prefix, it) },
-                // The title tap and a milestone card push the mission page
-                // on THIS tab's stack (idempotent for the page already on top).
-                onOpenMission = { shell.pushMission(it) },
+                showsBackButton = true,
                 pinMenu = chatPinMenu(pins, convoID, pinsController),
-                onOpenProject = { shell.openProject(it) },
             )
         }
 
@@ -1227,28 +1310,12 @@ private fun SignedInApp(
                             CoordinatorRoot.Setup -> CoordinatorSetupView(onChoose = { showCoordinatorChooser = true }, modifier = rootSwipe)
                             is CoordinatorRoot.Chat -> {
                                 val convoID = root.convoID
-                                ChatRoute(
-                                    deps = deps,
-                                    session = session,
+                                TabChatRoute(
                                     convoID = convoID,
-                                    vmCache = vmCache,
-                                    title = summaryFor(convoID)?.title ?: "",
-                                    boxName = summaryFor(convoID)?.boxName,
-                                    sessionShort = summaryFor(convoID)?.sessionShort,
-                                    boxShort = summaryFor(convoID)?.boxShort,
-                                    roomBoxNames = summaryFor(convoID)?.roomBoxNames ?: emptyList(),
-                                    roomBoxShorts = summaryFor(convoID)?.roomBoxShorts ?: emptyList(),
+                                    prefix = AppTab.COORDINATOR.routePrefix,
                                     onBack = {},
                                     showsBackButton = false,
-                                    onOpenChild = { shell.pushChat(it) },
-                                    // The root cannot be replaced: the sibling
-                                    // is pushed once, later switches replace it.
-                                    onSwitchTo = { sibling -> shell.switchSubChat(convoID, sibling) },
-                                    onOpenConversation = onOpenConversation,
-                                    onOpenItems = { nav.navigate("${AppTab.COORDINATOR.routePrefix}items/$convoID") },
-                                    onOpenItem = { nav.pushItem(AppTab.COORDINATOR.routePrefix, it) },
-                                    onOpenMission = { shell.pushMission(it) },
-                                    onOpenProject = { shell.openProject(it) },
+                                    pinMenu = null,
                                 )
                             }
                         }
@@ -1354,41 +1421,12 @@ private fun SignedInApp(
                                 (goToResolver.find(num) as? GoToNumberResolver.Found.Hit)?.hit
                             })
                         }
-                        SearchScreen(
+                        SearchRoute(
                             viewModel = searchVM,
-                            // A result REPLACES the Conversations path (the shell's
-                            // openChat pops search along with anything else over
-                            // the list).
-                            onSelectChat = { chat -> shell.openChat(chat.id) },
-                            onSelectMessage = { hit ->
-                                // Arm the (cached) chat VM's in-conversation search
-                                // with the query, then navigate: a cold VM parks the
-                                // jump until its first snapshot lands (apple #172).
-                                val query = searchVM.trimmedQuery
-                                val (chatVM, _) = vmCache.viewModels(hit.roomID)
-                                // sessionScope, not this route's composition scope:
-                                // the navigation below cancels the latter before the
-                                // query's first suspend (Bugbot, #56).
-                                sessionScope.launch { chatVM.beginChatSearch(query) }
-                                shell.openChat(hit.roomID)
-                            },
-                            // A number hit: the item is pushed over the
-                            // search (back returns to the results); a mission
-                            // or a milestone's mission opens on its own tab.
-                            onSelectNumber = { hit ->
-                                when (val opened = goToResolver.open(hit)) {
-                                    is GoToNumberResolver.Opened.Message -> opened.text
-                                    is GoToNumberResolver.Opened.Target -> {
-                                        when (val target = opened.target) {
-                                            is GoToTarget.Item -> nav.pushItem(AppTab.CONVERSATIONS.routePrefix, target.itemID)
-                                            is GoToTarget.Mission -> shell.openMission(target.missionID)
-                                        }
-                                        null
-                                    }
-                                }
-                            },
+                            // A number hit's item is pushed over the search
+                            // (back returns to the results).
+                            openItem = { nav.pushItem(AppTab.CONVERSATIONS.routePrefix, it) },
                             onBack = { nav.popBackStack() },
-                            liveChats = allChats,
                         )
                     }
 
@@ -1705,29 +1743,11 @@ private fun SignedInApp(
                 // only its root.
                 navigation(route = AppTab.SEARCH.route, startDestination = AppTab.SEARCH.rootRoute) {
                     composable(AppTab.SEARCH.rootRoute) {
-                        SearchScreen(
+                        SearchRoute(
                             viewModel = tabSearchVM,
-                            onSelectChat = { chat -> shell.openChat(chat.id) },
-                            onSelectMessage = { hit ->
-                                val query = tabSearchVM.trimmedQuery
-                                val (chatVM, _) = vmCache.viewModels(hit.roomID)
-                                sessionScope.launch { chatVM.beginChatSearch(query) }
-                                shell.openChat(hit.roomID)
-                            },
-                            onSelectNumber = { hit ->
-                                when (val opened = goToResolver.open(hit)) {
-                                    is GoToNumberResolver.Opened.Message -> opened.text
-                                    is GoToNumberResolver.Opened.Target -> {
-                                        when (val target = opened.target) {
-                                            is GoToTarget.Item -> shell.openItemFromSearch(target.itemID)
-                                            is GoToTarget.Mission -> shell.openMission(target.missionID)
-                                        }
-                                        null
-                                    }
-                                }
-                            },
+                            // An item opens on For you, where items live.
+                            openItem = { shell.openItemFromSearch(it) },
                             onBack = null,
-                            liveChats = allChats,
                             onSelectTracker = { hit ->
                                 val num = hit.num
                                 when (hit.kind) {
