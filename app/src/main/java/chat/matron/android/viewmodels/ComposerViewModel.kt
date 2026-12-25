@@ -28,7 +28,7 @@ sealed interface PaletteSuggestion {
 }
 
 /// Drives the message composer: text input, slash-command palette, recent-folder
-/// completion, sent-message recall, and the send / attach actions. Ported from
+/// completion, and the send / attach actions. Ported from
 /// matron-apple's `ComposerViewModel`.
 ///
 /// Platform adaptation: the Swift `attachFiles([URL])` / `StagedAttachment.stage(
@@ -60,9 +60,7 @@ class ComposerViewModel(
     private val unsentEpoch = unsentReplies?.epoch ?: 0
     private var restoringUnsent = false
 
-    /// User-editable input text. Every change is saved as the unsent draft,
-    /// except a sent line recalled with Up/Down, which leaves the saved draft
-    /// as it was.
+    /// User-editable input text. Every change is saved as the unsent draft.
     var input: String = ""
         set(value) {
             field = value
@@ -112,22 +110,6 @@ class ComposerViewModel(
             persistUnsent()
         }
 
-    /// True while the user is walking sent-message history via Up/Down.
-    private val _isNavigatingHistory = MutableStateFlow(false)
-    val isNavigatingHistory: StateFlow<Boolean> = _isNavigatingHistory.asStateFlow()
-
-    /// Index of the keyboard-highlighted palette row, or `null` when none.
-    private val _paletteSelection = MutableStateFlow<Int?>(null)
-    val paletteSelection: StateFlow<Int?> = _paletteSelection.asStateFlow()
-
-    /// Terminal-style recall of previously-sent messages, keyed by room. Owned
-    /// here (not injected) so its lifetime tracks the view model.
-    private val history = SentMessageHistory()
-
-    /// The last value a recall write put into [input] — so [handleInputChange]
-    /// can tell a programmatic recall from a user keystroke.
-    private var lastRecalledValue: String? = null
-
     /// Input string for which folder suggestions are suppressed (set by
     /// [selectFolder] so the palette closes on pick).
     private var folderSuggestionsSuppressedFor: String? = null
@@ -144,12 +126,7 @@ class ComposerViewModel(
     private fun persistUnsent() {
         val store = unsentReplies ?: return
         if (restoringUnsent) return
-        // A recalled sent line isn't a draft: while the field shows one, the
-        // stashed draft is what is saved, with the tray as it is now. Anything
-        // else in the field (cleared by a send, or edited) is the draft.
-        val showingRecalled = lastRecalledValue != null && input == lastRecalledValue
-        val text = history.stashed?.takeIf { showingRecalled } ?: input
-        store.save(unsentPlace, UnsentReply(text, _stagedAttachments.value), unsentEpoch)
+        store.save(unsentPlace, UnsentReply(input, _stagedAttachments.value), unsentEpoch)
     }
 
     /// Whether [send] would do anything — an attachment alone is a valid message.
@@ -182,52 +159,6 @@ class ComposerViewModel(
     fun selectCommand(command: BotCommand) {
         input = command.trigger + " "
         palettePinnedOpen = false
-    }
-
-    /// Rows the palette shows: the unified suggestion list in argument/folder-
-    /// completion mode, filtered commands otherwise. Must mirror the palette
-    /// view's "suggestions win" display rule so the keyboard highlight and the
-    /// rendered rows agree.
-    val paletteItemCount: Int
-        get() {
-            val suggestions = paletteSuggestions
-            return if (suggestions.isEmpty()) filteredCommands.size else suggestions.size
-        }
-
-    /// Down-arrow: highlight the first row, or step down, clamping at the last.
-    /// No-op during a history walk (the arrows keep walking history).
-    fun paletteMoveDown() {
-        val count = paletteItemCount
-        if (!showPalette || _isNavigatingHistory.value || count == 0) return
-        val current = _paletteSelection.value
-        _paletteSelection.value = minOf(current?.plus(1) ?: 0, count - 1)
-    }
-
-    /// Up-arrow: step up, clamping at the first row; with no highlight, start at
-    /// the last. No-op during a history walk.
-    fun paletteMoveUp() {
-        val count = paletteItemCount
-        if (!showPalette || _isNavigatingHistory.value || count == 0) return
-        val current = _paletteSelection.value
-        _paletteSelection.value = maxOf(current?.minus(1) ?: (count - 1), 0)
-    }
-
-    /// Return-key: picks the highlighted palette row. Returns `true` when a row
-    /// was picked (caller must not send), `false` when nothing is highlighted.
-    fun confirmPaletteSelection(): Boolean {
-        if (!showPalette) return false
-        val index = _paletteSelection.value ?: return false
-        _paletteSelection.value = null
-        val suggestions = paletteSuggestions
-        if (suggestions.isNotEmpty()) {
-            if (index !in suggestions.indices) return false
-            selectSuggestion(suggestions[index])
-            return true
-        }
-        val cmds = filteredCommands
-        if (index !in cmds.indices) return false
-        selectCommand(cmds[index])
-        return true
     }
 
     /// The palette's second mode: the matched command's static argument
@@ -328,8 +259,6 @@ class ComposerViewModel(
             val pending = input
             input = ""
             tray = emptyList()
-            lastRecalledValue = null
-            _isNavigatingHistory.value = false
             folderSuggestionsSuppressedFor = null
             ComposerDraftMemory.forget(roomID)
 
@@ -339,7 +268,6 @@ class ComposerViewModel(
                 } else {
                     sendAttachments(attachments, trimmed)
                 }
-                if (trimmed.isNotEmpty()) history.record(trimmed, roomID)
                 recentFolderArgument(trimmed)?.let { recentFolders.record(it) }
                 _sendError.value = null
             } catch (cancelled: AttachmentSendCancelled) {
@@ -513,48 +441,10 @@ class ComposerViewModel(
         val captionDelivered: Boolean,
     ) : CancellationException("attachment send cancelled")
 
-    /// Up-arrow: recalls an older sent message into [input], terminal-style.
-    /// No-op when there's no older entry. Enters navigation mode on success.
-    fun recallOlder() {
-        val text = history.recallOlder(roomID, input) ?: return
-        applyRecalled(text)
-        _isNavigatingHistory.value = true
-    }
-
-    /// Down-arrow: walks forward toward newer messages, finally restoring the
-    /// stashed draft (exiting navigation) past the newest. No-op unless walking.
-    fun recallNewer() {
-        if (!_isNavigatingHistory.value) return
-        val text = history.recallNewer(roomID) ?: return
-        applyRecalled(text)
-        _isNavigatingHistory.value = history.isNavigating
-    }
-
-    /// Called on every input mutation. A user edit exits history navigation and
-    /// clears the palette highlight + folder suppression.
+    /// Called on every input mutation. A user edit clears the folder
+    /// suppression.
     fun handleInputChange() {
-        _paletteSelection.value = null
         folderSuggestionsSuppressedFor?.let { if (input != it) folderSuggestionsSuppressedFor = null }
-        if (input == lastRecalledValue) return
-        lastRecalledValue = null
-        if (_isNavigatingHistory.value) {
-            _isNavigatingHistory.value = false
-            history.endRecall()
-        }
-    }
-
-    /// Exits an active history walk, restoring the stashed in-progress draft.
-    /// Called on disappear BEFORE persisting the draft. No-op outside navigation.
-    fun exitHistoryNavigation() {
-        if (!_isNavigatingHistory.value) return
-        _isNavigatingHistory.value = false
-        val draft = history.cancelRecall() ?: return
-        applyRecalled(draft)
-    }
-
-    private fun applyRecalled(text: String) {
-        lastRecalledValue = text
-        input = text
     }
 
     /// Extracts the folder-path argument from a sent `/start`/`/workdir` command

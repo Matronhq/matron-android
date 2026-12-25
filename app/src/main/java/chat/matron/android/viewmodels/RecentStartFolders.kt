@@ -4,11 +4,11 @@ package chat.matron.android.viewmodels
 /// sessions in (via `/start` or `/workdir`), powering recent-folder completion
 /// in the composer's slash palette.
 ///
-/// Unlike [ComposerDraftMemory] / [SentMessageHistory] — session-scoped and
-/// in-memory — this store is persisted through an injected [KeyValueStore] (the
-/// Android analogue of the Swift original's injected `UserDefaults`) so a folder
-/// typed once is still suggested after an app relaunch. Tests point it at an
-/// in-memory store.
+/// Unlike [ComposerDraftMemory] — session-scoped and in-memory — this store
+/// is persisted through an injected [KeyValueStore] (the Android analogue of
+/// the Swift original's injected `UserDefaults`) so a folder typed once is
+/// still suggested after an app relaunch. Tests point it at an in-memory
+/// store.
 ///
 /// The stored paths are the raw strings the user typed — they name folders on
 /// the *bridge* machine, not the device, so there's nothing to expand or

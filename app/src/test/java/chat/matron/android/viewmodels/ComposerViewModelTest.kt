@@ -21,10 +21,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
-/// Ported from matron-apple's `ComposerViewModelTests` plus the
-/// `ComposerViewModel`-wiring half of `SentMessageHistoryTests` (the model half
-/// lives in `SentMessageHistoryTest`). The Swift `[URL]` attach currency becomes
-/// `File`s staged into an injected staging directory.
+/// Ported from matron-apple's `ComposerViewModelTests`. The Swift `[URL]`
+/// attach currency becomes `File`s staged into an injected staging directory.
 class ComposerViewModelTest {
 
     @Before
@@ -932,196 +930,6 @@ class ComposerViewModelTest {
         assertFalse(vm.showPalette)
     }
 
-    // MARK: - palette keyboard navigation
-
-    @Test
-    fun paletteSelection_startsNilAndMovesWithinBounds() {
-        val vm = makeVM(roomID = "!r", commands = BotCommandCatalog.claudeBridge)
-        vm.input = "/"
-        assertNull(vm.paletteSelection.value)
-        val count = vm.paletteItemCount
-        assertTrue(count > 1)
-
-        vm.paletteMoveDown()
-        assertEquals(0, vm.paletteSelection.value)
-        repeat(count + 3) { vm.paletteMoveDown() }
-        assertEquals(count - 1, vm.paletteSelection.value)
-
-        repeat(count + 3) { vm.paletteMoveUp() }
-        assertEquals(0, vm.paletteSelection.value)
-    }
-
-    @Test
-    fun paletteMoveUp_fromNoSelection_startsAtLastRow() {
-        val vm = makeVM(roomID = "!r", commands = BotCommandCatalog.claudeBridge)
-        vm.input = "/"
-        vm.paletteMoveUp()
-        assertEquals(vm.paletteItemCount - 1, vm.paletteSelection.value)
-    }
-
-    @Test
-    fun confirmPaletteSelection_picksHighlightedCommand() {
-        val vm = makeVM(roomID = "!r", commands = BotCommandCatalog.claudeBridge)
-        vm.input = "/sta"
-        val expected = vm.filteredCommands[0].trigger
-        vm.paletteMoveDown()
-        assertTrue(vm.confirmPaletteSelection())
-        assertEquals("$expected ", vm.input)
-        assertNull(vm.paletteSelection.value)
-    }
-
-    @Test
-    fun confirmPaletteSelection_withoutHighlight_fallsThroughToSend() {
-        val vm = makeVM(roomID = "!r", commands = BotCommandCatalog.claudeBridge)
-        vm.input = "/start"
-        assertFalse(vm.confirmPaletteSelection())
-        assertEquals("/start", vm.input)
-    }
-
-    @Test
-    fun confirmPaletteSelection_picksHighlightedFolder() {
-        val store = emptyRecentFolders()
-        store.record("~/one")
-        store.record("~/two")
-        val vm = makeVM(roomID = "!r", commands = BotCommandCatalog.claudeBridge, recentFolders = store)
-        // "~" filters the palette to folder rows alone (no flag matches),
-        // most-recent-first: row 0 is "~/two", row 1 is "~/one".
-        vm.input = "/start ~"
-        vm.paletteMoveDown()
-        vm.paletteMoveDown()
-        assertTrue(vm.confirmPaletteSelection())
-        assertEquals("/start ~/one", vm.input)
-        assertNull(vm.paletteSelection.value)
-    }
-
-    @Test
-    fun paletteSelection_resetsOnUserEdit() {
-        val vm = makeVM(roomID = "!r", commands = BotCommandCatalog.claudeBridge)
-        vm.input = "/"
-        vm.paletteMoveDown()
-        vm.paletteMoveDown()
-        assertEquals(1, vm.paletteSelection.value)
-
-        vm.input = "/sta"
-        vm.handleInputChange()
-        assertNull(vm.paletteSelection.value)
-    }
-
-    @Test
-    fun paletteMove_noOpDuringHistoryWalk() = runBlocking {
-        val vm = makeVM(roomID = "!r", commands = BotCommandCatalog.claudeBridge)
-        vm.input = "/start"
-        vm.send()
-        vm.recallOlder()
-        assertTrue(vm.isNavigatingHistory.value)
-        assertEquals("/start", vm.input)
-        assertTrue(vm.showPalette)
-
-        vm.paletteMoveDown()
-        vm.paletteMoveUp()
-        assertNull(vm.paletteSelection.value)
-    }
-
-    @Test
-    fun paletteMove_noOpWhenPaletteHidden() {
-        val vm = makeVM(roomID = "!r", commands = BotCommandCatalog.claudeBridge)
-        vm.input = "plain message"
-        vm.paletteMoveDown()
-        assertNull(vm.paletteSelection.value)
-        assertFalse(vm.confirmPaletteSelection())
-    }
-
-    // MARK: - sent-message recall wiring (ComposerViewModel half of SentMessageHistoryTests)
-
-    @Test
-    fun send_recordsIntoHistory_recallableViaUp() = runBlocking {
-        val vm = makeVM(roomID = "!r")
-        vm.input = "  hello  "
-        vm.send()
-        assertEquals("", vm.input)
-        assertFalse(vm.isNavigatingHistory.value)
-
-        vm.recallOlder()
-        assertEquals("hello", vm.input)
-        assertTrue(vm.isNavigatingHistory.value)
-    }
-
-    @Test
-    fun recallOlder_onEmptyHistory_isNoOp() {
-        val vm = makeVM(roomID = "!r")
-        vm.recallOlder()
-        assertEquals("", vm.input)
-        assertFalse(vm.isNavigatingHistory.value)
-    }
-
-    @Test
-    fun recallUpDown_walksAndRestoresInProgressDraft() = runBlocking {
-        val vm = makeVM(roomID = "!r")
-        vm.input = "first"; vm.send()
-        vm.input = "second"; vm.send()
-
-        vm.input = "wip"
-        vm.handleInputChange()
-        vm.recallOlder()
-        assertEquals("second", vm.input)
-        vm.recallOlder()
-        assertEquals("first", vm.input)
-
-        vm.recallNewer()
-        assertEquals("second", vm.input)
-        vm.recallNewer()
-        assertEquals("wip", vm.input)
-        assertFalse(vm.isNavigatingHistory.value)
-    }
-
-    @Test
-    fun userEdit_exitsNavigation() = runBlocking {
-        val vm = makeVM(roomID = "!r")
-        vm.input = "sent"; vm.send()
-
-        vm.recallOlder()
-        assertEquals("sent", vm.input)
-        assertTrue(vm.isNavigatingHistory.value)
-
-        vm.input = "sentX"
-        vm.handleInputChange()
-        assertFalse(vm.isNavigatingHistory.value)
-
-        vm.recallNewer()
-        assertEquals("sentX", vm.input)
-    }
-
-    @Test
-    fun programmaticRecallWrite_doesNotExitNavigation() = runBlocking {
-        val vm = makeVM(roomID = "!r")
-        vm.input = "a"; vm.send()
-        vm.input = "b"; vm.send()
-
-        vm.recallOlder() // input -> "b"
-        vm.handleInputChange() // deferred onChange for the recall write
-        assertTrue(vm.isNavigatingHistory.value)
-        vm.recallOlder() // still navigating -> "a"
-        assertEquals("a", vm.input)
-    }
-
-    @Test
-    fun exitHistoryNavigation_restoresDraft_forPersistence() = runBlocking {
-        val vm = makeVM(roomID = "!r")
-        vm.input = "sent"; vm.send()
-
-        vm.input = "half-typed draft"
-        vm.handleInputChange()
-        vm.recallOlder()
-        assertEquals("sent", vm.input)
-
-        vm.exitHistoryNavigation()
-        assertEquals("half-typed draft", vm.input)
-        assertFalse(vm.isNavigatingHistory.value)
-
-        vm.exitHistoryNavigation()
-        assertEquals("half-typed draft", vm.input)
-    }
-
     // MARK: - Argument suggestions (apple #161, 2026-08-10 spec phase 1)
 
     private fun recentsWith(vararg paths: String) = emptyRecentFolders().also { store -> paths.forEach { store.record(it) } }
@@ -1182,7 +990,7 @@ class ComposerViewModelTest {
         vm.input = "/restart "
         assertTrue(vm.showPalette)
         assertEquals(listOf("--force", "--browser"), argumentValues(vm))
-        assertEquals(2, vm.paletteItemCount)
+        assertEquals(2, vm.paletteSuggestions.size)
     }
 
     @Test
@@ -1224,12 +1032,11 @@ class ComposerViewModelTest {
     }
 
     @Test
-    fun confirmPaletteSelection_picksFromUnifiedList() {
+    fun selectSuggestion_picksTheFolderRowFromTheUnifiedList() {
         val vm = makeVM(commands = BotCommandCatalog.claudeBridge, recentFolders = recentsWith("~/proj"))
         vm.input = "/start "
-        // Walk the highlight to the folder row: 3 argument rows precede it.
-        repeat(4) { vm.paletteMoveDown() }
-        assertTrue(vm.confirmPaletteSelection())
+        // 3 argument rows precede the folder row.
+        vm.selectSuggestion(vm.paletteSuggestions[3])
         assertEquals("/start ~/proj", vm.input)
     }
 
@@ -1276,7 +1083,7 @@ class ComposerViewModelTest {
         vm.input = "/model "
         assertTrue(vm.showPalette)
         assertEquals(listOf("opus", "sonnet"), argumentValues(vm))
-        assertEquals(2, vm.paletteItemCount)
+        assertEquals(2, vm.paletteSuggestions.size)
         vm.input = "/effort "
         assertEquals(listOf("high"), argumentValues(vm))
     }
@@ -1303,17 +1110,16 @@ class ComposerViewModelTest {
         assertFalse(vm.showPalette)
     }
 
-    /// Keyboard selection walks the same rows as a tap.
+    /// The session's values are offered in order: the second row picks the
+    /// second value.
     @Test
-    fun confirmPaletteSelection_picksASessionValue() {
+    fun selectSuggestion_picksASessionValueRow() {
         val holder = StatusHolder(SessionStatus(
             modelOptions = listOf(SessionStatus.Option("opus", "Opus"), SessionStatus.Option("sonnet", "Sonnet")),
         ))
         val vm = composer(holder)
         vm.input = "/model "
-        vm.paletteMoveDown()
-        vm.paletteMoveDown()
-        assertTrue(vm.confirmPaletteSelection())
+        vm.selectSuggestion(vm.paletteSuggestions[1])
         assertEquals("/model sonnet ", vm.input)
     }
 
@@ -1363,46 +1169,5 @@ class ComposerViewModelTest {
         val again = persistentVM(unsentStore(root))
         assertEquals("try me", again.input)
         assertEquals(listOf("notes.txt"), again.stagedAttachments.value.map { it.filename })
-    }
-
-    @Test
-    fun recalledSentLine_doesNotOverwriteTheSavedDraft() = runBlocking {
-        val root = Files.createTempDirectory("unsent").toFile()
-        val vm = persistentVM(unsentStore(root))
-        vm.input = "sent earlier"
-        vm.send()
-        vm.input = "my draft"
-        vm.recallOlder()
-        assertEquals("sent earlier", vm.input)
-
-        assertEquals("my draft", persistentVM(unsentStore(root)).input)
-    }
-
-    @Test
-    fun trayChangeDuringRecall_isSavedWithTheStashedDraft() = runBlocking {
-        val root = Files.createTempDirectory("unsent").toFile()
-        val vm = persistentVM(unsentStore(root))
-        vm.input = "sent earlier"
-        vm.send()
-        vm.input = "my draft"
-        vm.recallOlder()
-        vm.attachFiles(listOf(makeTempFile("pic.png", "PNG")))
-
-        val again = persistentVM(unsentStore(root))
-        assertEquals("my draft", again.input)
-        assertEquals(listOf("pic.png"), again.stagedAttachments.value.map { it.filename })
-    }
-
-    @Test
-    fun sendDuringRecall_leavesNoSavedDraft() = runBlocking {
-        val root = Files.createTempDirectory("unsent").toFile()
-        val vm = persistentVM(unsentStore(root))
-        vm.input = "sent earlier"
-        vm.send()
-        vm.input = "my draft"
-        vm.recallOlder()
-        vm.send()
-
-        assertEquals("", persistentVM(unsentStore(root)).input)
     }
 }
