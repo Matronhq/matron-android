@@ -77,21 +77,16 @@ data class AgentSpawnRequest(
     }
 
     /// The card's "Runs" line — "Codex (box default) · gpt-5.1-codex ·
-    /// high" — or null when the card names none of agent, model, effort or a
-    /// fallback (an older journal's card, which then draws no row). A value
-    /// the box supplied says so; when every value shown came from the box,
-    /// that is said once, on the first. A Fable-limit fallback stands in for
-    /// a missing model. Mirrors matron-apple's `runsLine`.
+    /// high" — or null when the card names none of agent, model and effort
+    /// (an older journal's card). A value the box supplied says so; when
+    /// every value shown came from the box, that is said once, on the first.
+    /// A fallback model is not in the line: it has its own chip
+    /// ([fallbackLine]). Mirrors matron-apple's `runsLine`.
     val runsLine: String?
         get() {
             val parts = mutableListOf<Pair<String, Source?>>()
             agent?.let { parts.add((AGENT_NAMES[it] ?: it) to agentSource) }
-            if (model != null) {
-                parts.add(model to modelSource)
-            } else if (fallbackModel != null) {
-                val reason = if (fallbackReason == "fable_limit") " (Fable limit)" else ""
-                parts.add("$fallbackModel$reason" to null)
-            }
+            model?.let { parts.add(it to modelSource) }
             effort?.let { parts.add(it to effortSource) }
             if (parts.isEmpty()) return null
             val allFromBox = parts.all { it.second == Source.BOX_DEFAULT }
@@ -99,6 +94,18 @@ data class AgentSpawnRequest(
                 val marked = source == Source.BOX_DEFAULT && (!allFromBox || index == 0)
                 if (marked) "$text (box default)" else text
             }.joinToString(" · ")
+        }
+
+    /// The chip under the "Runs" line — "opus — Fable limit reached" — when
+    /// the child will start on a fallback model, else null. A named model
+    /// always wins over the fallback. A reason this app doesn't know is left
+    /// out: the model is still what will run. Mirrors matron-apple's
+    /// `fallbackLine`.
+    val fallbackLine: String?
+        get() = when {
+            model != null || fallbackModel == null -> null
+            fallbackReason == "fable_limit" -> "$fallbackModel — Fable limit reached"
+            else -> fallbackModel
         }
 
     /// The name to show for the requester, falling back to the device id

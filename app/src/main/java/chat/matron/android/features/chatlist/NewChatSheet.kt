@@ -54,7 +54,6 @@ import chat.matron.android.viewmodels.AgentRPCProviding
 import chat.matron.android.viewmodels.AgentCapacityFreshness
 import chat.matron.android.viewmodels.BoxCapacity
 import chat.matron.android.viewmodels.BoxCapacityCaching
-import chat.matron.android.viewmodels.ModelOption
 import chat.matron.android.viewmodels.NewChatViewModel
 import chat.matron.android.viewmodels.lastSeenText
 import kotlinx.coroutines.launch
@@ -94,6 +93,9 @@ fun NewChatSheet(
     val modelOptions by viewModel.modelOptions.collectAsStateWithLifecycle()
     val selectedModel by viewModel.selectedModel.collectAsStateWithLifecycle()
     val defaultModelLabel by viewModel.defaultModelLabel.collectAsStateWithLifecycle()
+    val effortOptions by viewModel.effortOptions.collectAsStateWithLifecycle()
+    val selectedEffort by viewModel.selectedEffort.collectAsStateWithLifecycle()
+    val defaultEffortLabel by viewModel.defaultEffortLabel.collectAsStateWithLifecycle()
     val agentOptions by viewModel.agentOptions.collectAsStateWithLifecycle()
     val selectedAgent by viewModel.selectedAgent.collectAsStateWithLifecycle()
     val wakingRows by viewModel.wakingRows.collectAsStateWithLifecycle()
@@ -217,11 +219,22 @@ fun NewChatSheet(
                 // empty menu would only ever offer "Default" (apple #169) —
                 // and while Codex is the agent, which takes no Claude model.
                 if (NewChatViewModel.modelPickerVisible(modelOptions, selectedAgent)) {
-                    ModelPickerRow(
-                        options = modelOptions,
+                    OptionPickerRow(
+                        title = "Model",
+                        options = modelOptions.map { it.value to it.label },
                         selected = selectedModel,
                         defaultTitle = NewChatViewModel.defaultRowTitle(defaultModelLabel),
                         onSelect = { viewModel.selectModel(it) },
+                    )
+                }
+                // Same rules as the model row above it.
+                if (NewChatViewModel.effortPickerVisible(effortOptions, selectedAgent)) {
+                    OptionPickerRow(
+                        title = "Effort",
+                        options = effortOptions.map { it.value to it.label },
+                        selected = selectedEffort,
+                        defaultTitle = NewChatViewModel.defaultRowTitle(defaultEffortLabel),
+                        onSelect = { viewModel.selectEffort(it) },
                     )
                 }
                 CustomFolderStarter(viewModel = viewModel, isStarting = isStarting) { workdir ->
@@ -257,28 +270,29 @@ private fun AgentSwitchRow(
     }
 }
 
-/// "Model: Opus ▾" — a menu of the box's offered aliases plus the bridge's
-/// own Default (null, which omits the `model` key from `start`).
-/// [defaultTitle] names that row: "Default (Fable)" when the box declared
-/// what it runs on, plain "Default" otherwise (apple #177).
+/// "Model: Opus ▾" or "Effort: High ▾" — a menu of the box's offered values
+/// ([options], as value to label) plus its own Default (null, which omits the
+/// key from `start`). [defaultTitle] names that row: "Default (Fable)" when
+/// the box declared what it runs on, plain "Default" otherwise (apple #177).
 @Composable
-private fun ModelPickerRow(
-    options: List<ModelOption>,
+private fun OptionPickerRow(
+    title: String,
+    options: List<Pair<String, String>>,
     selected: String?,
     defaultTitle: String,
     onSelect: (String?) -> Unit,
 ) {
     var open by remember { mutableStateOf(false) }
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("Model", modifier = Modifier.weight(1f))
+        Text(title, modifier = Modifier.weight(1f))
         Box {
             TextButton(onClick = { open = true }) {
-                Text(options.firstOrNull { it.value == selected }?.label ?: defaultTitle)
+                Text(options.firstOrNull { it.first == selected }?.second ?: defaultTitle)
             }
             DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
                 DropdownMenuItem(text = { Text(defaultTitle) }, onClick = { open = false; onSelect(null) })
-                options.forEach { option ->
-                    DropdownMenuItem(text = { Text(option.label) }, onClick = { open = false; onSelect(option.value) })
+                options.forEach { (value, label) ->
+                    DropdownMenuItem(text = { Text(label) }, onClick = { open = false; onSelect(value) })
                 }
             }
         }

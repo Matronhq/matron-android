@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cancel
@@ -151,7 +152,7 @@ private fun AgentSpawnRequestCardBody(
         if (request.workdir.isNotBlank()) Detail("Folder", request.workdir)
         // What the child will run, when the journal says (only newer cards
         // carry it — older ones draw exactly as before).
-        request.runsLine?.let { Detail("Runs", it) }
+        RunsDetail(request)
         // The full, unapproved seed prompt — the whole point of asking first.
         Text(
             request.task,
@@ -238,14 +239,38 @@ private fun resolvedIcon(outcome: String) = when (outcome) {
     else -> Icons.Filled.CheckCircle
 }
 
+/// What the child will run. A fallback model is a chip of its own rather than
+/// one more word in the line: it is not what the ask or the box chose, and the
+/// user should see that before approving.
+@Composable
+private fun RunsDetail(request: AgentSpawnRequest) {
+    val runs = request.runsLine
+    val fallback = request.fallbackLine
+    if (runs == null && fallback == null) return
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (runs != null) Detail("Runs", runs) else DetailLabel("Runs")
+        fallback?.let {
+            Text(
+                it,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier
+                    .background(MatronOrange.copy(alpha = 0.18f), CircleShape)
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun DetailLabel(label: String) {
+    Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
 @Composable
 private fun Detail(label: String, value: String) {
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(
-            label,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        DetailLabel(label)
         Text(value, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
     }
 }
