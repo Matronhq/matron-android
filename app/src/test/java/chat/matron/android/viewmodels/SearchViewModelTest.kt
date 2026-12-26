@@ -233,10 +233,10 @@ class SearchViewModelTest {
         val vm = SearchViewModel(FakeSearchService(), emptyList()) { num -> asked += num; itemHit(num) }
         vm.query = " #412 "
         vm.search()
-        assertEquals(itemHit(412), vm.numberHit.value)
+        assertEquals(itemHit(412), vm.numberHit)
         vm.query = "412"
         vm.search()
-        assertEquals(itemHit(412), vm.numberHit.value)
+        assertEquals(itemHit(412), vm.numberHit)
         assertEquals(listOf(412, 412), asked)
     }
 
@@ -249,7 +249,7 @@ class SearchViewModelTest {
         vm.query = "412"
         vm.search()
         assertEquals(1, vm.messageHits.value.size)
-        assertEquals(itemHit(412), vm.numberHit.value)
+        assertEquals(itemHit(412), vm.numberHit)
     }
 
     @Test
@@ -259,7 +259,7 @@ class SearchViewModelTest {
         for (text in listOf("build 412", "412a", "# 412", "0", "")) {
             vm.query = text
             vm.search()
-            assertEquals("\"$text\"", null, vm.numberHit.value)
+            assertEquals("\"$text\"", null, vm.numberHit)
         }
         assertEquals(emptyList<Int>(), asked)
     }
@@ -270,10 +270,10 @@ class SearchViewModelTest {
         val vm = SearchViewModel(FakeSearchService(), emptyList()) { answer() }
         vm.query = "412"
         vm.search()
-        assertEquals(null, vm.numberHit.value)
+        assertEquals(null, vm.numberHit)
         answer = { throw IllegalStateException("offline") }
         vm.search()
-        assertEquals(null, vm.numberHit.value)
+        assertEquals(null, vm.numberHit)
         assertEquals("a failed lookup is not a failed search", false, vm.searchFailed.value)
     }
 
@@ -282,7 +282,7 @@ class SearchViewModelTest {
         val vm = SearchViewModel(FakeSearchService(), emptyList())
         vm.query = "412"
         vm.search()
-        assertEquals(null, vm.numberHit.value)
+        assertEquals(null, vm.numberHit)
     }
 
     @Test
@@ -292,17 +292,56 @@ class SearchViewModelTest {
         val vm = SearchViewModel(fakeSearch, emptyList()) { itemHit(it) }
         vm.query = "412"
         vm.search()
-        assertEquals(itemHit(412), vm.numberHit.value)
+        assertEquals(itemHit(412), vm.numberHit)
         // The next search parks in the message query; the stale hit must
         // already be gone rather than sit above the new query's results.
         fakeSearch.queryGate = gate
         vm.query = "412 passed"
         val next = launch { vm.search() }
         yield()
-        assertEquals(null, vm.numberHit.value)
+        assertEquals(null, vm.numberHit)
         gate.complete(Unit)
         next.join()
-        assertEquals(null, vm.numberHit.value)
+        assertEquals(null, vm.numberHit)
+    }
+
+    /// The journal answers a merged number with the row that took its place.
+    /// Asking again must not take the hit away while the answer is awaited.
+    @Test
+    fun aMergedNumbersHitStaysThroughARepeatSearch() = runBlocking {
+        val merged = NumberHit(NumberKind.PROJECT, 415, "Docs site launch", "p415")
+        var gate: CompletableDeferred<Unit>? = null
+        val vm = SearchViewModel(search = null, allChats = emptyList()) { gate?.await(); merged }
+        vm.query = "412"
+        vm.search()
+        assertEquals(merged, vm.numberHit)
+        gate = CompletableDeferred()
+        vm.query = "412 "
+        val again = launch { vm.search() }
+        yield()
+        assertEquals("kept while #412 is asked again", merged, vm.numberHit)
+        gate.complete(Unit)
+        again.join()
+        assertEquals(merged, vm.numberHit)
+    }
+
+    /// The hit answers the number it was asked for, not the number it carries.
+    @Test
+    fun aMergedNumbersHitLeavesWhenItsOwnNumberIsTyped() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        val vm = SearchViewModel(search = null, allChats = emptyList()) { num ->
+            if (num == 415) gate.await()
+            NumberHit(NumberKind.PROJECT, 415, "Docs site launch", "p415")
+        }
+        vm.query = "412"
+        vm.search()
+        vm.query = "415"
+        val next = launch { vm.search() }
+        yield()
+        assertEquals(null, vm.numberHit)
+        gate.complete(Unit)
+        next.join()
+        assertEquals(415, vm.numberHit?.num)
     }
 
     /// Message search asks the journal, so answers can land out of order: a
@@ -342,10 +381,10 @@ class SearchViewModelTest {
         yield()
         vm.query = "412"
         vm.search()
-        assertEquals(itemHit(412, title = "T412"), vm.numberHit.value)
+        assertEquals(itemHit(412, title = "T412"), vm.numberHit)
         slow.complete(Unit)
         first.join()
-        assertEquals("the late #41 answer is dropped", itemHit(412, title = "T412"), vm.numberHit.value)
+        assertEquals("the late #41 answer is dropped", itemHit(412, title = "T412"), vm.numberHit)
     }
 
     @Test
@@ -358,7 +397,7 @@ class SearchViewModelTest {
         vm.query = "412 passed"
         slow.complete(Unit)
         first.join()
-        assertEquals(null, vm.numberHit.value)
+        assertEquals(null, vm.numberHit)
     }
 
     @Test
