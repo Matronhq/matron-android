@@ -67,6 +67,12 @@ class JournalAgentRPCService(
 /// [value] (apple #169).
 data class ModelOption(val value: String, val label: String)
 
+/// One effort level a bridge offers on its `recent_folders` reply
+/// (`effort_options`): [value] is what the `start` RPC's `effort` param takes,
+/// [label] is what the picker shows. Same shape and rules as [ModelOption]; a
+/// separate type so the two picks can't be mixed up.
+data class EffortOption(val value: String, val label: String)
+
 /// One coding agent a bridge offers on its `recent_folders` reply
 /// (`agent_options`): [value] is what the `start` RPC's `agent` param takes,
 /// [label] is what the switch shows. Same shape and rules as [ModelOption];
@@ -189,6 +195,47 @@ class NewChatViewModel(
         if (picked != null && options.none { it.value == picked }) _selectedModel.value = null
     }
 
+    // MARK: effort picker
+
+    /// The effort level `start` will carry, or null for the default — the
+    /// picker's "Default" row. Only ever set to a value the current box
+    /// listed (see [adoptEffortOptions]).
+    private val _selectedEffort = MutableStateFlow<String?>(null)
+    val selectedEffort: StateFlow<String?> = _selectedEffort.asStateFlow()
+
+    /// The effort levels the box on the folder step offers, in bridge order.
+    /// Empty for a bridge that doesn't send `effort_options`, which hides the
+    /// picker.
+    private val _effortOptions = MutableStateFlow<List<EffortOption>>(emptyList())
+    val effortOptions: StateFlow<List<EffortOption>> = _effortOptions.asStateFlow()
+
+    /// What the effort picker's null row will run at, when the box says
+    /// (`default_effort`). Display only, by the same rules as
+    /// [defaultModelLabel].
+    private val _defaultEffortLabel = MutableStateFlow<String?>(null)
+    val defaultEffortLabel: StateFlow<String?> = _defaultEffortLabel.asStateFlow()
+
+    /// The `effort_options` / `default_effort` learned alongside
+    /// [modelOptionsCache], same lifetime.
+    private val effortOptionsCache = mutableMapOf<Long, List<EffortOption>>()
+    private val defaultEffortCache = mutableMapOf<Long, String>()
+
+    /// The picker's choice: null is the default.
+    fun selectEffort(value: String?) {
+        _selectedEffort.value = value
+    }
+
+    /// Points the effort picker at one box's offer, and drops a pick that
+    /// offer doesn't contain, as [adoptModelOptions] does for the model.
+    private fun adoptEffortOptions(options: List<EffortOption>, defaultEffort: String?) {
+        _effortOptions.value = options
+        _defaultEffortLabel.value = defaultEffort?.let { value ->
+            options.firstOrNull { it.value == value }?.label ?: value
+        }
+        val picked = _selectedEffort.value
+        if (picked != null && options.none { it.value == picked }) _selectedEffort.value = null
+    }
+
     // MARK: agent switch (apple #179)
 
     /// Which coding agents the box on the folder step can start, in bridge
@@ -219,6 +266,11 @@ class NewChatViewModel(
     /// (and the pick parked, not dropped) while Codex is selected.
     val modelPickerVisible: Boolean
         get() = modelPickerVisible(_modelOptions.value, _selectedAgent.value)
+
+    /// The effort picker is Claude-only too: the offered levels are Claude's,
+    /// and the bridge answers `bad_effort` to one on a Codex start.
+    val effortPickerVisible: Boolean
+        get() = effortPickerVisible(_effortOptions.value, _selectedAgent.value)
 
     /// The `agent_options` / `default_agent` learned alongside
     /// [modelOptionsCache], same lifetime.
@@ -521,6 +573,8 @@ class NewChatViewModel(
                 folderCache.clear()
                 modelOptionsCache.clear()
                 defaultModelCache.clear()
+                effortOptionsCache.clear()
+                defaultEffortCache.clear()
                 agentOptionsCache.clear()
                 defaultAgentCache.clear()
                 val refreshing = connectedIDs.toSet()
@@ -556,6 +610,7 @@ class NewChatViewModel(
         // Model offers are per-box, so the step opens on what this box is
         // known to offer — nothing, until its own reply lands.
         adoptModelOptions(modelOptionsCache[agent.id] ?: emptyList(), defaultModelCache[agent.id])
+        adoptEffortOptions(effortOptionsCache[agent.id] ?: emptyList(), defaultEffortCache[agent.id])
         adoptAgentOptions(agentOptionsCache[agent.id] ?: emptyList(), defaultAgentCache[agent.id])
         if (!agent.connected) {
             // The first ask has already booted the box server-side; keep
@@ -582,6 +637,7 @@ class NewChatViewModel(
                 is RPCReply.Ok -> {
                     _folders.value = parseFolders(reply.result)
                     adoptModelOptions(parseModelOptions(reply.result), parseDefaultModel(reply.result))
+                    adoptEffortOptions(parseEffortOptions(reply.result), parseDefaultEffort(reply.result))
                     adoptAgentOptions(parseAgentOptions(reply.result), parseDefaultAgent(reply.result))
                 }
                 // The roster's `connected` is a snapshot; a box idle-stopped
@@ -656,6 +712,7 @@ class NewChatViewModel(
                         is RPCReply.Ok -> {
                             _folders.value = parseFolders(reply.result)
                             adoptModelOptions(parseModelOptions(reply.result), parseDefaultModel(reply.result))
+                            adoptEffortOptions(parseEffortOptions(reply.result), parseDefaultEffort(reply.result))
                             adoptAgentOptions(parseAgentOptions(reply.result), parseDefaultAgent(reply.result))
                             return
                         }
@@ -707,6 +764,7 @@ class NewChatViewModel(
             // adopted the (then-empty) cache on entry — take it too, or the
             // pickers stay hidden over a box that offered (Bugbot, #65).
             adoptModelOptions(modelOptionsCache[agent.id] ?: emptyList(), defaultModelCache[agent.id])
+            adoptEffortOptions(effortOptionsCache[agent.id] ?: emptyList(), defaultEffortCache[agent.id])
             adoptAgentOptions(agentOptionsCache[agent.id] ?: emptyList(), defaultAgentCache[agent.id])
             return
         }
@@ -741,6 +799,9 @@ class NewChatViewModel(
                 // alias at all: the pick stays parked for a flip back, but
                 // the bridge would answer `bad_model` to it.
                 if (agentPick == AgentOption.CLAUDE) _selectedModel.value?.let { put("model", it) }
+                // The same for effort: no pick omits the key, and a Codex
+                // session is never sent a Claude level (`bad_effort`).
+                if (agentPick == AgentOption.CLAUDE) _selectedEffort.value?.let { put("effort", it) }
             }
             try {
                 var reply = api.agentRequest(agent.id, "start", params.toString())
@@ -984,12 +1045,16 @@ class NewChatViewModel(
         val offered = parseModelOptions(result)
         val agents = parseAgentOptions(result)
         val boxDefaultModel = parseDefaultModel(result)
+        val efforts = parseEffortOptions(result)
+        val boxDefaultEffort = parseDefaultEffort(result)
         val boxDefaultAgent = parseDefaultAgent(result)
         modelOptionsCache[agentID] = offered
+        effortOptionsCache[agentID] = efforts
         agentOptionsCache[agentID] = agents
         // Absent on the wire means absent in the cache: a box that
         // stopped declaring a default must not keep its old one.
         if (boxDefaultModel != null) defaultModelCache[agentID] = boxDefaultModel else defaultModelCache.remove(agentID)
+        if (boxDefaultEffort != null) defaultEffortCache[agentID] = boxDefaultEffort else defaultEffortCache.remove(agentID)
         if (boxDefaultAgent != null) defaultAgentCache[agentID] = boxDefaultAgent else defaultAgentCache.remove(agentID)
         // The folder step may already be showing this box with its own
         // live fetch failed (it raced ahead of this reply): swap the
@@ -1003,6 +1068,7 @@ class NewChatViewModel(
             _folders.value = folders
             _foldersError.value = null
             adoptModelOptions(offered, boxDefaultModel)
+            adoptEffortOptions(efforts, boxDefaultEffort)
             adoptAgentOptions(agents, boxDefaultAgent)
         }
     }
@@ -1152,9 +1218,29 @@ class NewChatViewModel(
             (result as? JsonObject)?.stringOrNull("default_model")?.takeIf { it.isNotEmpty() }
 
         /// "Default (Fable)" for a box that declares its default, plain
-        /// "Default" otherwise.
-        fun defaultRowTitle(defaultModelLabel: String?): String =
-            defaultModelLabel?.let { "Default ($it)" } ?: "Default"
+        /// "Default" otherwise. The model and effort pickers share it.
+        fun defaultRowTitle(defaultLabel: String?): String =
+            defaultLabel?.let { "Default ($it)" } ?: "Default"
+
+        /// Reads `effort_options`: the effort levels a `start` there may name.
+        /// Optional; the same rules as [parseModelOptions], including dropping
+        /// a `default` entry, which the picker already has as its null row.
+        fun parseEffortOptions(result: JsonElement): List<EffortOption> {
+            val obj = result as? JsonObject ?: return emptyList()
+            val raw = obj.arrayOrNull("effort_options") ?: return emptyList()
+            val seen = mutableSetOf<String>()
+            return raw.objects().mapNotNull { entry ->
+                val value = entry.stringOrNull("value")?.takeIf { it.isNotEmpty() && it != "default" }
+                    ?: return@mapNotNull null
+                if (!seen.add(value)) return@mapNotNull null
+                EffortOption(value, entry.stringOrNull("label")?.takeIf { it.isNotEmpty() } ?: value)
+            }
+        }
+
+        /// Reads `default_effort`: the level a start with no `effort` runs at.
+        /// Optional; null reads plain "Default".
+        fun parseDefaultEffort(result: JsonElement): String? =
+            (result as? JsonObject)?.stringOrNull("default_effort")?.takeIf { it.isNotEmpty() }
 
         /// Reads `agent_options` out of a `recent_folders` reply: the coding
         /// agents a `start` there may name. Optional like every block a
@@ -1183,6 +1269,10 @@ class NewChatViewModel(
         fun modelPickerVisible(options: List<ModelOption>, selectedAgent: String): Boolean =
             options.isNotEmpty() && selectedAgent == AgentOption.CLAUDE
 
+        /// The same for the effort picker, also Claude-only.
+        fun effortPickerVisible(options: List<EffortOption>, selectedAgent: String): Boolean =
+            options.isNotEmpty() && selectedAgent == AgentOption.CLAUDE
+
         fun parseFolders(result: JsonElement): List<RecentFolder> {
             val obj = result as? JsonObject ?: return emptyList()
             val raw = obj.arrayOrNull("folders") ?: return emptyList()
@@ -1207,6 +1297,7 @@ class NewChatViewModel(
             // The offer came from this box's own reply, so this means it has
             // changed its mind since — the default always works.
             "bad_model" -> "That box doesn't offer that model — pick another."
+            "bad_effort" -> "That box doesn't offer that effort — pick another."
             // Same story: the switch only ever shows what this box's own
             // reply offered, so the box has changed since (Codex uninstalled).
             "bad_agent" -> "That box can't start that agent — pick another."

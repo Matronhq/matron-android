@@ -110,6 +110,24 @@ class ItemSpawnConsentScreenTest {
         }
     }
 
+    /** A box out of Fable: the card says which model the session starts on instead. */
+    @Test
+    fun fallbackModelIsAChipOnTheCard() {
+        val fallback = request.copy(
+            agent = "claude", agentSource = AgentSpawnRequest.Source.BOX_DEFAULT,
+            effort = "high", effortSource = AgentSpawnRequest.Source.BOX_DEFAULT,
+            fallbackModel = "opus", fallbackReason = "fable_limit",
+        )
+        for ((appearance, name) in listOf(MatronAppearance.Light to "fallback-light", MatronAppearance.Dark to "fallback-dark")) {
+            show(appearance) { page(ItemSpawnConsent("sp_1", fallback, AgentSpawnCardState.Idle)) }.use {
+                node(By.text("Runs"))
+                screenshot(name)
+                node(By.text(checkNotNull(fallback.runsLine)))
+                node(By.text("opus — Fable limit reached"))
+            }
+        }
+    }
+
     @Test
     fun cardNotYetSyncedKeepsTheBody() {
         show(MatronAppearance.Light) { page(ItemSpawnConsent("sp_1", null, AgentSpawnCardState.Idle)) }.use {

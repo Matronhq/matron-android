@@ -173,6 +173,7 @@ class NewChatViewModelTest {
             RPCReply.Failure("not_ready", null) to "The agent didn't answer — is the box awake?",
             RPCReply.Failure("bad_workdir", "/nope") to "That folder doesn't exist on the box.",
             RPCReply.Failure("bad_model", "opus") to "That box doesn't offer that model — pick another.",
+            RPCReply.Failure("bad_effort", "max") to "That box doesn't offer that effort — pick another.",
             RPCReply.Failure("bad_agent", "codex") to "That box can't start that agent — pick another.",
             RPCReply.Failure("spawn_failed", "boom") to "Couldn't start — boom.",
             RPCReply.Failure("unsupported_mode", null) to "Couldn't start — unsupported_mode.",
@@ -472,6 +473,99 @@ class NewChatViewModelTest {
         assertNull("box b can't run opus — carrying the pick over would earn a bad_model", vm.selectedModel.value)
     }
 
+    // MARK: Effort picker
+
+    private val effortReply = """{"folders":[],"default_agent":"claude","default_effort":"high",
+        "agent_options":[{"value":"claude","label":"Claude Code"},{"value":"codex","label":"Codex"}],
+        "effort_options":[{"value":"low","label":"Low"},{"value":"high","label":"High"},{"value":"max","label":"Max"}]}"""
+
+    @Test
+    fun start_sendsSelectedEffort_andOmitsItWhenDefaultPicked() = runBlocking {
+        val fake = FakeAgentRPCProvider()
+        fake.devicesResult = Result.success(listOf(agent(9, connected = true)))
+        fake.replies["recent_folders"] = foldersReply(effortReply)
+        fake.replies["start"] = RPCReply.Failure("spawn_failed", null)
+        val vm = vmWith(fake)
+        vm.load()
+        assertTrue(vm.effortPickerVisible)
+        assertNull("the picker opens on the default", vm.selectedEffort.value)
+        vm.start("~/dev/app")
+        assertFalse("no pick means the box decides — omit the key", fake.requests.last().params.containsKey("effort"))
+
+        vm.selectEffort("max")
+        vm.start("~/dev/app")
+        assertEquals("max", fake.requests.last().params["effort"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun effortOptions_parsedFromRecentFolders() = runBlocking {
+        val fake = FakeAgentRPCProvider()
+        fake.devicesResult = Result.success(listOf(agent(9, connected = true)))
+        fake.replies["recent_folders"] = foldersReply(
+            """{"folders":[],"effort_options":[{"value":"default","label":"Default"},{"value":"high","label":"High"},{"value":"max"},{"value":"high","label":"High again"},{"label":"nameless"},{"value":""}]}""",
+        )
+        val vm = vmWith(fake)
+        vm.load()
+        assertEquals(listOf(EffortOption("high", "High"), EffortOption("max", "max")), vm.effortOptions.value)
+        assertEquals("Default", NewChatViewModel.defaultRowTitle(vm.defaultEffortLabel.value))
+    }
+
+    @Test
+    fun effortOptions_absentKeyHidesThePicker() = runBlocking {
+        val fake = FakeAgentRPCProvider()
+        fake.devicesResult = Result.success(listOf(agent(9, connected = true)))
+        fake.replies["recent_folders"] = foldersReply("""{"folders":[],"model_options":[{"value":"opus","label":"Opus"}]}""")
+        val vm = vmWith(fake)
+        vm.load()
+        assertTrue(vm.modelPickerVisible)
+        assertFalse("an older bridge omits the key", vm.effortPickerVisible)
+    }
+
+    @Test
+    fun codexPick_hidesTheEffortPicker_andOmitsTheEffort() = runBlocking {
+        val fake = FakeAgentRPCProvider()
+        fake.devicesResult = Result.success(listOf(agent(9, connected = true)))
+        fake.replies["recent_folders"] = foldersReply(effortReply)
+        fake.replies["start"] = RPCReply.Failure("spawn_failed", null)
+        val vm = vmWith(fake)
+        vm.load()
+        vm.selectEffort("max")
+
+        vm.selectAgent("codex")
+        assertFalse(vm.effortPickerVisible)
+        vm.start("~/dev/app")
+        assertFalse("a Codex start never carries a Claude level", fake.requests.last().params.containsKey("effort"))
+
+        vm.selectAgent("claude")
+        assertTrue(vm.effortPickerVisible)
+        assertEquals("the pick was parked, not thrown away", "max", vm.selectedEffort.value)
+    }
+
+    /// The offer and its default come from the roster prefetch, follow the
+    /// box, and a pick the next box doesn't list is dropped.
+    @Test
+    fun switchingBoxes_followsTheEffortOfferAndDropsAnUnlistedPick() = runBlocking {
+        val fake = FakeAgentRPCProvider()
+        val agents = listOf(agent(1, name = "a", connected = true), agent(2, name = "b", connected = true))
+        fake.devicesResult = Result.success(agents)
+        fake.repliesByDevice[1] = foldersReply(effortReply)
+        fake.repliesByDevice[2] = foldersReply("""{"folders":[],"effort_options":[{"value":"low","label":"Low"}]}""")
+        val vm = vmWith(fake)
+        vm.load()
+        val before = fake.requests.count { it.method == "recent_folders" }
+        vm.select(agents[0])
+        assertEquals("High", vm.defaultEffortLabel.value)
+        vm.selectEffort("low")
+        vm.select(agents[1])
+        assertEquals("a level the new box also offers survives", "low", vm.selectedEffort.value)
+        assertNull("box b declares no default", vm.defaultEffortLabel.value)
+        vm.select(agents[0])
+        vm.selectEffort("max")
+        vm.select(agents[1])
+        assertNull("box b doesn't offer max — carrying it over would earn a bad_effort", vm.selectedEffort.value)
+        assertEquals("served from the prefetch, not re-asked", before, fake.requests.count { it.method == "recent_folders" })
+    }
+
     // MARK: Default model (apple #177)
 
     @Test
@@ -681,6 +775,7 @@ class NewChatViewModelTest {
                 foldersReply(
                     """{"folders":[{"path":"/w/app","last_used":100}],"default_model":"fable",
                      "model_options":[{"value":"fable","label":"Fable"}],"default_agent":"claude",
+                     "default_effort":"high","effort_options":[{"value":"high","label":"High"},{"value":"max","label":"Max"}],
                      "agent_options":[{"value":"claude","label":"Claude Code"},{"value":"codex","label":"Codex"}]}""",
                 ), // fan-out, parked
                 RPCReply.Failure("internal", null), // select()'s live call
@@ -705,6 +800,9 @@ class NewChatViewModelTest {
         assertEquals("claude", vm.selectedAgent.value)
         assertTrue(vm.modelPickerVisible)
         assertEquals("Default (Fable)", vm.defaultRowTitle)
+        assertTrue("the repair brought the effort offer with it", vm.effortPickerVisible)
+        assertEquals(listOf("high", "max"), vm.effortOptions.value.map { it.value })
+        assertEquals("High", vm.defaultEffortLabel.value)
         vm.start("/w/app")
         assertEquals(
             "the box offered agents, so start names one",
@@ -730,6 +828,7 @@ class NewChatViewModelTest {
             listOf(
                 foldersReply(
                     """{"folders":[],"default_model":"fable","model_options":[{"value":"fable","label":"Fable"}],
+                     "default_effort":"high","effort_options":[{"value":"high","label":"High"},{"value":"max","label":"Max"}],
                      "default_agent":"codex","agent_options":[{"value":"claude","label":"Claude Code"},{"value":"codex","label":"Codex"}]}""",
                 ), // fan-out
                 RPCReply.Failure("internal", null), // select()'s live call
@@ -752,6 +851,8 @@ class NewChatViewModelTest {
         assertTrue(vm.agentSwitchVisible)
         assertEquals("opens on the box default the cached reply named", "codex", vm.selectedAgent.value)
         assertEquals("Fable", vm.defaultModelLabel.value)
+        assertEquals("the cached reply's effort offer came too", listOf("high", "max"), vm.effortOptions.value.map { it.value })
+        assertEquals("High", vm.defaultEffortLabel.value)
         vm.start("/x")
         assertEquals("codex", fake.requests.last().params["agent"]?.jsonPrimitive?.content)
         assertFalse("a Codex start carries no Claude model", fake.requests.last().params.containsKey("model"))

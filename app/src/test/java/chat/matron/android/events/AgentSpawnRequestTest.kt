@@ -171,8 +171,26 @@ class AgentSpawnRequestTest {
     }
 
     @Test
-    fun runsLine_fableLimitFallbackStandsInForAMissingModel() {
-        val request = withRuns(""","agent":"claude","fallback_model":"opus","fallback_reason":"fable_limit"""")
-        assertEquals("Claude · opus (Fable limit)", request.runsLine)
+    fun fallbackLine_saysWhichModelAndWhy() {
+        val request = withRuns(
+            ""","agent":"claude","agent_source":"box_default","effort":"high","effort_source":"box_default",""" +
+                """"fallback_model":"opus","fallback_reason":"fable_limit"""",
+        )
+        assertEquals("opus — Fable limit reached", request.fallbackLine)
+        assertEquals("the fallback is a chip, not part of the line", "Claude (box default) · high", request.runsLine)
+    }
+
+    @Test
+    fun fallbackLine_aNamedModelWins() {
+        val request = withRuns(""","model":"fable","fallback_model":"opus","fallback_reason":"fable_limit"""")
+        assertNull(request.fallbackLine)
+        assertEquals("fable", request.runsLine)
+    }
+
+    @Test
+    fun fallbackLine_unknownReasonIsLeftOut() {
+        assertEquals("opus", withRuns(""","fallback_model":"opus","fallback_reason":"something_new"""").fallbackLine)
+        assertEquals("opus", withRuns(""","fallback_model":"opus"""").fallbackLine)
+        assertNull(AgentSpawnRequest.parse(payload(ask))!!.fallbackLine)
     }
 }
