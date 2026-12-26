@@ -305,6 +305,45 @@ class SearchViewModelTest {
         assertEquals(null, vm.numberHit.value)
     }
 
+    /// The journal answers a merged number with the row that took its place.
+    /// Asking again must not take the hit away while the answer is awaited.
+    @Test
+    fun aMergedNumbersHitStaysThroughARepeatSearch() = runBlocking {
+        val merged = NumberHit(NumberKind.PROJECT, 415, "Docs site launch", "p415")
+        var gate: CompletableDeferred<Unit>? = null
+        val vm = SearchViewModel(search = null, allChats = emptyList()) { gate?.await(); merged }
+        vm.query = "412"
+        vm.search()
+        assertEquals(merged, vm.numberHit.value)
+        gate = CompletableDeferred()
+        vm.query = "412 "
+        val again = launch { vm.search() }
+        yield()
+        assertEquals("kept while #412 is asked again", merged, vm.numberHit.value)
+        gate.complete(Unit)
+        again.join()
+        assertEquals(merged, vm.numberHit.value)
+    }
+
+    /// The hit answers the number it was asked for, not the number it carries.
+    @Test
+    fun aMergedNumbersHitLeavesWhenItsOwnNumberIsTyped() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        val vm = SearchViewModel(search = null, allChats = emptyList()) { num ->
+            if (num == 415) gate.await()
+            NumberHit(NumberKind.PROJECT, 415, "Docs site launch", "p415")
+        }
+        vm.query = "412"
+        vm.search()
+        vm.query = "415"
+        val next = launch { vm.search() }
+        yield()
+        assertEquals(null, vm.numberHit.value)
+        gate.complete(Unit)
+        next.join()
+        assertEquals(415, vm.numberHit.value?.num)
+    }
+
     /// Message search asks the journal, so answers can land out of order: a
     /// slow one for `rel` must not replace the results for `release`.
     @Test
