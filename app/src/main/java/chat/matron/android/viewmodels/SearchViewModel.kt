@@ -46,11 +46,17 @@ class SearchViewModel(
     /// search when the user taps a grouped message row.
     val trimmedQuery: String get() = query.trim()
 
+    /// A number hit with the number it answers, which is not always the one
+    /// it carries: the journal answers a merged number with the row that took
+    /// its place. The screen shows it only while that is still the number typed.
+    data class NumberResult(val asked: Int, val hit: NumberHit)
+
     /// The item, mission, milestone or project the query names when it is a
     /// bare number (`412` / `#412`), shown above the chat and message hits.
     /// `null` for any other query and when nothing has that number.
-    private val _numberHit = MutableStateFlow<NumberHit?>(null)
-    val numberHit: StateFlow<NumberHit?> = _numberHit.asStateFlow()
+    private val _numberResult = MutableStateFlow<NumberResult?>(null)
+    val numberResult: StateFlow<NumberResult?> = _numberResult.asStateFlow()
+    val numberHit: NumberHit? get() = _numberResult.value?.hit
 
     /// The journal's tracker hits with the query they answer, in one value
     /// so the screen never pairs new hits with an old query (or the other
@@ -179,7 +185,7 @@ class SearchViewModel(
         val num = numberLookup?.let { GoToNumberParser.parse(trimmed) }
         // Drop a hit the new query no longer names BEFORE anything suspends,
         // so "#412 · Item" never sits above results for a different query.
-        if (_numberHit.value?.let { it.num != num } == true) _numberHit.value = null
+        if (_numberResult.value?.asked != num) _numberResult.value = null
         if (trackerHitsQuery != trimmed) _trackerResults.value = TrackerResults()
         if (trimmed.isEmpty()) {
             _messageHits.value = emptyList()
@@ -261,6 +267,6 @@ class SearchViewModel(
             MatronDebug.breadcrumb("SearchViewModel: number lookup failed: $e")
             null
         }
-        if (query.trim() == askedFor) _numberHit.value = hit
+        if (query.trim() == askedFor) _numberResult.value = hit?.let { NumberResult(num, it) }
     }
 }
