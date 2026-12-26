@@ -775,6 +775,7 @@ class NewChatViewModelTest {
                 foldersReply(
                     """{"folders":[{"path":"/w/app","last_used":100}],"default_model":"fable",
                      "model_options":[{"value":"fable","label":"Fable"}],"default_agent":"claude",
+                     "default_effort":"high","effort_options":[{"value":"high","label":"High"},{"value":"max","label":"Max"}],
                      "agent_options":[{"value":"claude","label":"Claude Code"},{"value":"codex","label":"Codex"}]}""",
                 ), // fan-out, parked
                 RPCReply.Failure("internal", null), // select()'s live call
@@ -799,6 +800,9 @@ class NewChatViewModelTest {
         assertEquals("claude", vm.selectedAgent.value)
         assertTrue(vm.modelPickerVisible)
         assertEquals("Default (Fable)", vm.defaultRowTitle)
+        assertTrue("the repair brought the effort offer with it", vm.effortPickerVisible)
+        assertEquals(listOf("high", "max"), vm.effortOptions.value.map { it.value })
+        assertEquals("High", vm.defaultEffortLabel.value)
         vm.start("/w/app")
         assertEquals(
             "the box offered agents, so start names one",
@@ -824,6 +828,7 @@ class NewChatViewModelTest {
             listOf(
                 foldersReply(
                     """{"folders":[],"default_model":"fable","model_options":[{"value":"fable","label":"Fable"}],
+                     "default_effort":"high","effort_options":[{"value":"high","label":"High"},{"value":"max","label":"Max"}],
                      "default_agent":"codex","agent_options":[{"value":"claude","label":"Claude Code"},{"value":"codex","label":"Codex"}]}""",
                 ), // fan-out
                 RPCReply.Failure("internal", null), // select()'s live call
@@ -846,6 +851,8 @@ class NewChatViewModelTest {
         assertTrue(vm.agentSwitchVisible)
         assertEquals("opens on the box default the cached reply named", "codex", vm.selectedAgent.value)
         assertEquals("Fable", vm.defaultModelLabel.value)
+        assertEquals("the cached reply's effort offer came too", listOf("high", "max"), vm.effortOptions.value.map { it.value })
+        assertEquals("High", vm.defaultEffortLabel.value)
         vm.start("/x")
         assertEquals("codex", fake.requests.last().params["agent"]?.jsonPrimitive?.content)
         assertFalse("a Codex start carries no Claude model", fake.requests.last().params.containsKey("model"))

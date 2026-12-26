@@ -122,6 +122,7 @@ class ItemSpawnConsentScreenTest {
             show(appearance) { page(ItemSpawnConsent("sp_1", fallback, AgentSpawnCardState.Idle)) }.use {
                 node(By.text("Runs"))
                 screenshot(name)
+                node(By.text(checkNotNull(fallback.runsLine)))
                 node(By.text("opus — Fable limit reached"))
             }
         }
