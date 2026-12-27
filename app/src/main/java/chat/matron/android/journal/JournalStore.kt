@@ -85,6 +85,13 @@ class JournalStore(
 
     // MARK: Cursor
 
+    /// Own messages stored as history ahead of the replay that confirmed a
+    /// queued send there. The replay brings each again, and must not take a
+    /// second queued send with the same words for it. One that confirmed
+    /// nothing as history (its send was queued after the journal's stamp, by
+    /// this device's clock) is still confirmed by the replay.
+    private val historyConfirmedSeqs: MutableSet<Long> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
     suspend fun cursor(): Long = metaDao.value(CURSOR_KEY)?.toLongOrNull() ?: 0
 
     // MARK: Sync scope
@@ -318,7 +325,16 @@ class JournalStore(
                     lastSeq = c.lastSeq, snippet = c.snippet, createdAt = c.createdAt,
                     lastActivityTS = c.lastTS, muted = false, hidden = false,
                     readUpToSeq = if (resetLocalState) c.lastSeq else 0,
-                    unreadCount = if (adoptUnread) c.unreadCount ?: 0 else 0, parentConvoID = c.parentConvoID,
+                    // An open chat's newest events can be stored ahead of the
+                    // replay before the conversation has a row, and the replay
+                    // does not count an event that is already stored: a row
+                    // made here counts them.
+                    unreadCount = when {
+                        adoptUnread -> c.unreadCount ?: 0
+                        resetLocalState -> 0
+                        else -> recountUnread(c.id, 0)
+                    },
+                    parentConvoID = c.parentConvoID,
                     agentDeviceID = c.agentDeviceID,
                     participants = c.participants?.let(ConversationEntity::encodeParticipants),
                     participantConvos = c.participantConvos?.let(ConversationEntity::encodeParticipantConvos),
@@ -375,10 +391,16 @@ class JournalStore(
         // [tombstonedForStorage]. The derived columns below read `stored`
         // so they describe what is on disk.
         val stored = tombstonedForStorage(event, now)
-        eventDao.insertReplace(EventEntity.from(stored))
+        // Already stored when an open chat's newest events were fetched ahead
+        // of the replay ([insertHistory]), which counted it as unread then:
+        // it must not be counted twice.
+        val entity = EventEntity.from(stored)
+        val alreadyStored = eventDao.insertIgnoreReturningRow(entity) == -1L
+        if (alreadyStored) eventDao.insertReplace(entity)
         SummaryEntryEntity.from(event)?.let { summaryEntryDao.insertIgnore(it) }
 
-        var convo = conversationDao.byId(event.convoID) ?: ConversationEntity(
+        val existing = conversationDao.byId(event.convoID)
+        var convo = existing ?: ConversationEntity(
             id = event.convoID, title = "", sessionState = SessionState.RUNNING, lastSeq = 0,
             snippet = "", createdAt = event.ts.toEpochMilli(), lastActivityTS = null,
             muted = false, hidden = false, readUpToSeq = 0, unreadCount = 0, parentConvoID = null,
@@ -463,7 +485,7 @@ class JournalStore(
                 )
                 // A silent event is shown and never counted (protocol "Silent
                 // events"); [recountUnread] leaves it out too.
-                if (event.sender != ownSender && event.seq > convo.readUpToSeq &&
+                if (!alreadyStored && event.sender != ownSender && event.seq > convo.readUpToSeq &&
                     !JournalEventType.isSilent(event.payload)
                 ) {
                     convo = convo.copy(unreadCount = convo.unreadCount + 1)
@@ -480,6 +502,11 @@ class JournalStore(
                 }
             }
         }
+        // Events stored ahead of the replay before this row existed were
+        // never counted ([insertHistory] counts only for a row that is
+        // there), and are not counted as the replay brings them: count what
+        // is stored, this event included.
+        if (existing == null) convo = convo.copy(unreadCount = recountUnread(convo.id, convo.readUpToSeq))
         conversationDao.upsert(convo)
         metaDao.upsert(MetaEntity(CURSOR_KEY, event.seq.toString()))
         // Delivery confirmation for the offline outbox, in the SAME
@@ -491,7 +518,13 @@ class JournalStore(
         // duplicate echo beside the delivered message.
         // An item marker's `fallback_for` text twin is journal-authored under
         // the writer's sender, never a queued send — it must not confirm one.
-        if (event.sender == ownSender && event.type == JournalEventType.TEXT && !event.isItemFallbackText()) {
+        // Not when the same event already confirmed one as history.
+        // Read, not removed: this transaction can still roll back, and the
+        // replay then brings the event again.
+        val confirmedAsHistory = alreadyStored && event.seq in historyConfirmedSeqs
+        if (!confirmedAsHistory && event.sender == ownSender && event.type == JournalEventType.TEXT &&
+            !event.isItemFallbackText()
+        ) {
             event.body()?.let { deleteFirstMatchingInTransaction(event.convoID, it) }
         }
         return true
@@ -520,8 +553,36 @@ class JournalStore(
     /// Each conversation's read marker (see [refreshSummaries]).
     suspend fun readMarks(): Map<String, Long> = eventDao.readMarks().associate { it.id to it.readUpToSeq }
 
-    suspend fun insertHistory(events: List<JournalEvent>, now: Long = System.currentTimeMillis()) {
+    /// [onlyIf] is asked inside the transaction, and nothing is written (and
+    /// false is returned) when it says no: a caller whose rows answer a question that a wipe or a
+    /// later fetch may have overtaken checks that here, where neither can
+    /// land between the check and the write.
+    suspend fun insertHistory(
+        events: List<JournalEvent>,
+        now: Long = System.currentTimeMillis(),
+        onlyIf: (() -> Boolean)? = null,
+    ): Boolean {
+        // [historyConfirmedSeqs] is not part of the transaction: a failure
+        // undoes the outbox deletes, so it must take these back too.
+        val confirmedHere = mutableListOf<Long>()
+        try {
+            return insertHistoryInTransaction(events, now, onlyIf, confirmedHere)
+        } catch (e: Throwable) {
+            historyConfirmedSeqs.removeAll(confirmedHere.toSet())
+            throw e
+        }
+    }
+
+    private suspend fun insertHistoryInTransaction(
+        events: List<JournalEvent>,
+        now: Long,
+        onlyIf: (() -> Boolean)?,
+        confirmedHere: MutableList<Long>,
+    ): Boolean {
+        var written = false
         db.withTransaction {
+            if (onlyIf != null && !onlyIf()) return@withTransaction
+            written = true
             // Only events stored by this call confirm a send below: one
             // already stored did so when it landed, and fetching it again (a
             // For you only chat opened twice) must not take a different,
@@ -540,7 +601,13 @@ class JournalStore(
             // old history can't eat a fresh queued send.
             for (e in inserted) {
                 if (e.sender != ownSender || e.type != JournalEventType.TEXT || e.isItemFallbackText()) continue
-                e.body()?.let { deleteFirstMatchingInTransaction(e.convoID, it, journaledAtMs = e.ts.toEpochMilli()) }
+                val confirmed = e.body()?.let {
+                    deleteFirstMatchingInTransaction(e.convoID, it, journaledAtMs = e.ts.toEpochMilli())
+                }
+                if (confirmed != null) {
+                    confirmedHere += e.seq
+                    historyConfirmedSeqs.add(e.seq)
+                }
             }
             // Paginated rows can include unread messages (e.g. the refill after
             // a snapshot_required wipe). Live applyJournal counts unread
@@ -563,6 +630,7 @@ class JournalStore(
                 )
             }
         }
+        return written
     }
 
     // MARK: Reads
@@ -844,6 +912,7 @@ class JournalStore(
     /// [wipeOutbox] separately.
     suspend fun wipe() {
         db.withTransaction {
+            historyConfirmedSeqs.clear()
             eventDao.deleteAll()
             conversationDao.deleteAll()
             metaDao.deleteAll()

@@ -413,6 +413,66 @@ class ItemsSyncTest {
         assertEquals("a stopped sync reads nothing", stopped, api.listQueries.size)
     }
 
+    /// An item page that is open refetches its thread when a list read brings
+    /// a newer copy of the item: the read at the start of a catch-up brings
+    /// the page up to date before the replay reaches the item's marker.
+    @Test
+    fun aListReadRefetchesTheThreadOfAnOpenItemItBroughtANewerCopyOf() = runBlocking {
+        val api = FakeItems()
+        val rig = make(api)
+        rig.store.upsertItems(listOf(item("open", 1, 5_000), item("same", 2, 5_000), item("closed", 3, 5_000)))
+        api.detail("open", item("open", 1, 9_000), emptyList())
+        api.detail("same", item("same", 2, 5_000), emptyList())
+        api.detail("closed", item("closed", 3, 9_000), emptyList())
+        // The journal's copies of "open" and "closed" are newer; "same" is as stored.
+        api.listResponses = listOf(
+            ItemsPage(listOf(item("open", 1, 9_000), item("same", 2, 5_000), item("closed", 3, 9_000)), null),
+        )
+        rig.sync.itemPageOpened("open")
+        rig.sync.itemPageOpened("same")
+        rig.sync.start()
+        waitUntil { rig.states.subscriptionCount.value > 0 }
+        rig.states.value = SyncConnectionState.CatchingUp
+        waitUntil { api.itemCalls == 1 }
+        delay(100)
+        assertEquals("only the open item with a newer copy", 1, api.itemCalls)
+        // A page that closed is no longer refetched.
+        rig.sync.itemPageClosed("open")
+        api.listResponses = listOf(ItemsPage(listOf(item("open", 1, 12_000)), null))
+        rig.sync.refresh(ItemsScope.All)
+        delay(100)
+        assertEquals(1, api.itemCalls)
+        rig.sync.stop()
+    }
+
+    /// The list read that brought the newer copy stored it, so the next one
+    /// sees nothing newer: a thread refetch that failed is still owed.
+    @Test
+    fun anOpenItemsThreadIsRefetchedAgainAfterARefetchThatFailed() = runBlocking {
+        val api = FakeItems()
+        val rig = make(api)
+        rig.store.upsertItems(listOf(item("open", 1, 5_000)))
+        // No detail yet: the first refetch fails.
+        api.listResponses = listOf(ItemsPage(listOf(item("open", 1, 9_000)), null))
+        rig.sync.itemPageOpened("open")
+        rig.sync.start()
+        waitUntil { rig.states.subscriptionCount.value > 0 }
+        rig.states.value = SyncConnectionState.CatchingUp
+        waitUntil { api.itemCalls == 1 }
+        delay(100)
+        api.detail("open", item("open", 1, 9_000), emptyList())
+        api.listResponses = listOf(ItemsPage(listOf(item("open", 1, 9_000)), null))
+        rig.sync.refresh(ItemsScope.All)
+        waitUntil { api.itemCalls == 2 }
+        delay(150)
+        // It succeeded, so the read after that owes nothing.
+        api.listResponses = listOf(ItemsPage(listOf(item("open", 1, 9_000)), null))
+        rig.sync.refresh(ItemsScope.All)
+        delay(150)
+        assertEquals(2, api.itemCalls)
+        rig.sync.stop()
+    }
+
     /// A list read the catch-up started is cancelled and joined by stop():
     /// nothing it fetched lands after sign-out.
     @Test

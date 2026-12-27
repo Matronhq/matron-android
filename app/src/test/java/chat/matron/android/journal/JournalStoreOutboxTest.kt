@@ -231,4 +231,34 @@ class JournalStoreOutboxTest {
         store.outboxInsert("b", "c1", "again")
         assertEquals(listOf("a", "b"), store.outboxFlow("c1").first().map { it.localID })
     }
+
+    /// An open chat's newest events are stored as history ahead of the replay,
+    /// which then brings them again: one event confirms one queued send.
+    @Test
+    fun anEventStoredAheadOfTheReplayConfirmsOneSendOnly() = runBlocking {
+        val store = makeStore()
+        store.outboxInsert("a", "c1", "ok", now = 1)
+        store.outboxInsert("b", "c1", "ok", now = 2)
+        store.outboxMarkAttempt("a")
+        store.outboxMarkAttempt("b")
+        store.insertHistory(listOf(ownText(5, "ok")))
+        assertEquals(listOf("b"), store.outboxPending().map { it.localID })
+        store.applyJournal(ownText(5, "ok"))
+        assertEquals("the same event takes no second send", listOf("b"), store.outboxPending().map { it.localID })
+        store.applyJournal(ownText(6, "ok"))
+        assertTrue(store.outboxPending().isEmpty())
+    }
+
+    /// History only confirms a send queued before the journal's stamp. When
+    /// this device's clock put the send after it, the replay still confirms it.
+    @Test
+    fun theReplayConfirmsASendItsEventDidNotConfirmAsHistory() = runBlocking {
+        val store = makeStore()
+        store.outboxInsert("a", "c1", "ok", now = 9_000)
+        store.outboxMarkAttempt("a")
+        store.insertHistory(listOf(ownText(5, "ok")))
+        assertEquals(listOf("a"), store.outboxPending().map { it.localID })
+        store.applyJournal(ownText(5, "ok"))
+        assertTrue(store.outboxPending().isEmpty())
+    }
 }

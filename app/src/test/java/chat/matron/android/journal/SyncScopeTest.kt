@@ -61,15 +61,20 @@ class SyncScopeTest {
         val calls = CopyOnWriteArrayList<Triple<String, Long?, Int>>()
         @Volatile var failuresLeft = 0
         @Volatile var gate: CompletableDeferred<Unit>? = null
+        @Volatile var answerBeforeGate = false
 
         override suspend fun messages(convoID: String, beforeSeq: Long?, limit: Int): List<JournalEvent> {
             calls += Triple(convoID, beforeSeq, limit)
+            // What the journal held when the request reached it; a gated
+            // answer is read after the wait unless [answerBeforeGate].
+            val asked = events
             gate?.await()
             if (failuresLeft > 0) {
                 failuresLeft -= 1
                 error("offline")
             }
-            return events.filter { it.convoID == convoID && (beforeSeq == null || it.seq < beforeSeq) }
+            return (if (answerBeforeGate) asked else events)
+                .filter { it.convoID == convoID && (beforeSeq == null || it.seq < beforeSeq) }
                 .sortedBy { it.seq }.takeLast(limit)
         }
     }
@@ -356,6 +361,172 @@ class SyncScopeTest {
         assertEquals(1L, today.events)
         assertEquals(1, today.catchUps)
         assertEquals(1, today.conversationFetches)
+        engine.endSync()
+    }
+
+    // MARK: Open screen first
+
+    @Test
+    fun aChatOnScreenIsFetchedAheadOfALongReplay() = runBlocking {
+        val pages = FakePages(listOf(event(1500), event(1990)))
+        val socket = FakeWebSocketConnection().apply { serve(helloOK(2000, sync = null)) }
+        val store = seededStore()
+        val engine = makeEngine(store, listOf(socket), pages, scope = SyncScope.EVERYTHING)
+        engine.setViewing("c1")
+        engine.beginSync()
+        waitUntil { store.events("c1").size == 2 }
+        assertEquals(listOf(1500L, 1990L), store.events("c1").map { it.seq })
+        assertEquals("the replay has brought nothing yet", 0L, store.cursor())
+        assertEquals(1, pages.calls.size)
+        assertEquals(2, store.conversation("c1")!!.unreadCount)
+        // The replay then brings the same events, and everything else.
+        socket.serve(journalLine(1500))
+        socket.serve(journalLine(1600, convo = "c2"))
+        socket.serve(journalLine(1990))
+        socket.serve(journalLine(2000, convo = "c2"))
+        waitUntil { store.cursor() == 2000L }
+        assertEquals(listOf(1500L, 1990L), store.events("c1").map { it.seq })
+        assertEquals("an event fetched ahead is counted once", 2, store.conversation("c1")!!.unreadCount)
+        assertEquals(2, store.conversation("c2")!!.unreadCount)
+        engine.endSync()
+    }
+
+    @Test
+    fun aChatOpenedDuringALongReplayIsFetchedAtOnce() = runBlocking {
+        val pages = FakePages(listOf(event(1990)))
+        val socket = FakeWebSocketConnection().apply { serve(helloOK(2000, sync = null)) }
+        val store = seededStore()
+        val engine = makeEngine(store, listOf(socket), pages, scope = SyncScope.EVERYTHING)
+        engine.beginSync()
+        waitUntil { engine.stateStream.value is SyncConnectionState.CatchingUp }
+        assertTrue("nothing is on screen", pages.calls.isEmpty())
+        engine.setViewing("c1")
+        waitUntil { store.events("c1").isNotEmpty() }
+        assertEquals(listOf(1990L), store.events("c1").map { it.seq })
+        assertEquals(0L, store.cursor())
+        engine.endSync()
+    }
+
+    @Test
+    fun aShortReplayFetchesNothing() = runBlocking {
+        val pages = FakePages(listOf(event(30)))
+        val socket = FakeWebSocketConnection().apply { serve(helloOK(40, sync = null)) }
+        val engine = makeEngine(seededStore(), listOf(socket), pages, scope = SyncScope.EVERYTHING)
+        engine.setViewing("c1")
+        engine.beginSync()
+        waitUntil { engine.stateStream.value is SyncConnectionState.CatchingUp }
+        delay(100)
+        assertTrue("the replay is quicker than a fetch", pages.calls.isEmpty())
+        engine.endSync()
+    }
+
+    @Test
+    fun onForYouAChatOnScreenIsFetchedBeforeTheReplayEnds() = runBlocking {
+        val pages = FakePages(listOf(event(1990)))
+        val socket = FakeWebSocketConnection().apply { serve(helloOK(2000)) }
+        val store = seededStore()
+        val engine = makeEngine(store, listOf(socket), pages)
+        engine.setViewing("c1")
+        engine.beginSync()
+        waitUntil { store.events("c1").isNotEmpty() }
+        assertEquals(listOf(1990L), store.events("c1").map { it.seq })
+        assertEquals("only the fetch after the replay says how far it is complete", 0L, store.syncedSeq("c1"))
+        // The journal wrote one more before the replay ended.
+        pages.events = listOf(event(1990), event(2001))
+        socket.serve(cursorFrame(2001))
+        waitUntil { store.syncedSeq("c1") == 2001L }
+        assertEquals(listOf(1990L, 2001L), store.events("c1").map { it.seq })
+        engine.endSync()
+    }
+
+    @Test
+    fun anEventStoredAheadOfTheReplayIsCountedOnce() = runBlocking {
+        val store = seededStore()
+        store.insertHistory(listOf(event(30), event(31)))
+        assertEquals(2, store.conversation("c1")!!.unreadCount)
+        assertEquals("history never moves the cursor", 0L, store.cursor())
+        assertTrue(store.applyJournal(event(30)))
+        assertTrue(store.applyJournal(event(31)))
+        assertTrue(store.applyJournal(event(32)))
+        assertEquals(3, store.conversation("c1")!!.unreadCount)
+        assertEquals(listOf(30L, 31L, 32L), store.events("c1").map { it.seq })
+        assertEquals(32L, store.cursor())
+    }
+
+    @Test
+    fun eventsStoredAheadForAConversationNotYetHereAreCountedWhenItArrives() = runBlocking {
+        val store = seededStore()
+        store.insertHistory(listOf(event(30, convo = "new"), event(31, convo = "new")))
+        assertNull("history makes no conversation row", store.conversation("new"))
+        assertTrue(store.applyJournal(event(30, convo = "new")))
+        assertEquals("both stored events are counted as the row arrives", 2, store.conversation("new")!!.unreadCount)
+        assertTrue(store.applyJournal(event(31, convo = "new")))
+        assertEquals(2, store.conversation("new")!!.unreadCount)
+    }
+
+    @Test
+    fun eventsStoredAheadAreCountedWhenASummaryMakesTheConversation() = runBlocking {
+        val store = seededStore()
+        store.insertHistory(listOf(event(30, convo = "new"), event(31, convo = "new")))
+        store.refreshSummaries(listOf(ConvoSummaryDTO("new", "", "running", 31, "", 0)))
+        assertEquals(2, store.conversation("new")!!.unreadCount)
+        assertTrue(store.applyJournal(event(30, convo = "new")))
+        assertTrue(store.applyJournal(event(31, convo = "new")))
+        assertEquals(2, store.conversation("new")!!.unreadCount)
+    }
+
+    @Test
+    fun theFetchAheadStopsAtWhatTheMirrorHolds() = runBlocking {
+        // 450 events in the chat since the cursor: three pages of 200 reach it.
+        val pages = FakePages((1L..450L).map { event(it * 4) })
+        val socket = FakeWebSocketConnection().apply { serve(helloOK(2000, sync = null)) }
+        val store = seededStore()
+        val engine = makeEngine(store, listOf(socket), pages, scope = SyncScope.EVERYTHING)
+        engine.setViewing("c1")
+        engine.beginSync()
+        waitUntil { store.events("c1").size == 450 }
+        assertEquals(450, store.events("c1").size)
+        assertEquals(3, pages.calls.size)
+        engine.endSync()
+    }
+
+    @Test
+    fun aFetchAheadThatDoesNotReachTheMirrorStoresNothing() = runBlocking {
+        // More than five pages of 200 in the chat since the cursor.
+        val pages = FakePages((1L..1100L).map { event(it) })
+        val socket = FakeWebSocketConnection().apply { serve(helloOK(2000, sync = null)) }
+        val store = seededStore()
+        val engine = makeEngine(store, listOf(socket), pages, scope = SyncScope.EVERYTHING)
+        engine.setViewing("c1")
+        engine.beginSync()
+        waitUntil { pages.calls.size == OPEN_SCREEN_MAX_PAGES }
+        delay(150)
+        assertEquals(OPEN_SCREEN_MAX_PAGES, pages.calls.size)
+        assertTrue("newest events are not shown right under old ones", store.events("c1").isEmpty())
+        engine.endSync()
+    }
+
+    @Test
+    fun onForYouAnAnswerThatArrivesAfterTheReplayIsDropped() = runBlocking {
+        val pages = FakePages(listOf(event(1990)))
+        val gate = CompletableDeferred<Unit>()
+        pages.gate = gate
+        pages.answerBeforeGate = true
+        val socket = FakeWebSocketConnection().apply { serve(helloOK(2000)) }
+        val store = seededStore()
+        val engine = makeEngine(store, listOf(socket), pages)
+        engine.setViewing("c1")
+        engine.beginSync()
+        waitUntil { pages.calls.size == 1 }
+        // The replay ends while the fetch ahead is still out; the journal has
+        // since dropped the event that fetch will answer with.
+        pages.events = emptyList()
+        socket.serve(cursorFrame(2000))
+        waitUntil { pages.calls.size >= 2 }
+        gate.complete(Unit)
+        waitUntil { store.syncedSeq("c1") == 2000L }
+        delay(150)
+        assertTrue("the late answer is not stored", store.events("c1").isEmpty())
         engine.endSync()
     }
 
