@@ -375,7 +375,12 @@ class JournalStore(
         // [tombstonedForStorage]. The derived columns below read `stored`
         // so they describe what is on disk.
         val stored = tombstonedForStorage(event, now)
-        eventDao.insertReplace(EventEntity.from(stored))
+        // Already stored when an open chat's newest events were fetched ahead
+        // of the replay ([insertHistory]), which counted it then: it must not
+        // be counted, or confirm a queued send, twice.
+        val entity = EventEntity.from(stored)
+        val alreadyStored = eventDao.insertIgnoreReturningRow(entity) == -1L
+        if (alreadyStored) eventDao.insertReplace(entity)
         SummaryEntryEntity.from(event)?.let { summaryEntryDao.insertIgnore(it) }
 
         var convo = conversationDao.byId(event.convoID) ?: ConversationEntity(
@@ -463,7 +468,7 @@ class JournalStore(
                 )
                 // A silent event is shown and never counted (protocol "Silent
                 // events"); [recountUnread] leaves it out too.
-                if (event.sender != ownSender && event.seq > convo.readUpToSeq &&
+                if (!alreadyStored && event.sender != ownSender && event.seq > convo.readUpToSeq &&
                     !JournalEventType.isSilent(event.payload)
                 ) {
                     convo = convo.copy(unreadCount = convo.unreadCount + 1)
@@ -491,7 +496,9 @@ class JournalStore(
         // duplicate echo beside the delivered message.
         // An item marker's `fallback_for` text twin is journal-authored under
         // the writer's sender, never a queued send — it must not confirm one.
-        if (event.sender == ownSender && event.type == JournalEventType.TEXT && !event.isItemFallbackText()) {
+        if (!alreadyStored && event.sender == ownSender && event.type == JournalEventType.TEXT &&
+            !event.isItemFallbackText()
+        ) {
             event.body()?.let { deleteFirstMatchingInTransaction(event.convoID, it) }
         }
         return true

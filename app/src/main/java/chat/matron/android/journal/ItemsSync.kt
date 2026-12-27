@@ -60,6 +60,16 @@ interface ItemsSyncing {
     suspend fun refresh(scope: ItemsScope): ItemsRefreshOutcome
     suspend fun refreshItem(id: String)
 
+    /// An item page for [id] came on screen. While it is open, a list read
+    /// that brings a newer copy of the item refetches its thread at once:
+    /// the read at the start of a catch-up, or on return to the front, then
+    /// brings the page up to date before the replay reaches the item's
+    /// marker. Pair with [itemPageClosed].
+    fun itemPageOpened(id: String) {}
+
+    /// The item page for [id] went away (see [itemPageOpened]).
+    fun itemPageClosed(id: String) {}
+
     /// Writes an item the server has just handed back (a close, a reopen)
     /// straight into the local cache. [refreshItem] is the only other way in
     /// and it swallows every failure by design — so a mutation that succeeds
@@ -199,6 +209,8 @@ class ItemsSync(
     /// waiting for the same item share one refetch: a reconnect replays each
     /// marker the device missed, often several for one item.
     private val pendingRefetches = LinkedHashSet<String>()
+    /// Item pages on screen, by item id, counted: two screens can show one item.
+    private val openItemPages = mutableMapOf<String, Int>()
     /// The workers taking [pendingRefetches], at most [REFETCH_WIDTH] at once,
     /// so a new item's refetch does not wait behind every other one.
     private val refetchWorkers = mutableSetOf<Job>()
@@ -249,6 +261,17 @@ class ItemsSync(
         }
         // No eager drain here: the connection state flow replays `Running`
         // once caught up, even on a cold start, and that already drains.
+    }
+
+    override fun itemPageOpened(id: String) {
+        synchronized(lock) { openItemPages[id] = (openItemPages[id] ?: 0) + 1 }
+    }
+
+    override fun itemPageClosed(id: String) {
+        synchronized(lock) {
+            val left = (openItemPages[id] ?: return) - 1
+            if (left > 0) openItemPages[id] = left else openItemPages.remove(id)
+        }
     }
 
     /// The app came to the front: read what changed since the last list read
@@ -397,7 +420,16 @@ class ItemsSync(
             do {
                 val page = api.listItems(query)
                 if (stopped || !currentCoroutineContext().isActive) return ItemsRefreshOutcome.Stopped
+                // A list read brings item rows, not their threads. An item
+                // page that is open refetches its thread now, rather than
+                // when the replay reaches the item's marker.
+                val open = synchronized(lock) { openItemPages.keys.toSet() }
+                val newerOpen = page.items.filter { it.id in open }.filter { fetched ->
+                    val stored = runCatching { store.item(fetched.id) }.getOrNull()
+                    stored == null || stored.updatedAt.isBefore(fetched.updatedAt)
+                }.map { it.id }
                 store.upsertItems(page.items)
+                newerOpen.forEach(::queueRefetch)
                 for (i in page.items) if (newestSeen == null || i.updatedAt.isAfter(newestSeen)) newestSeen = i.updatedAt
                 pageCount += 1
                 val next = page.nextCursor

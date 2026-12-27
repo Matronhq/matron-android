@@ -225,9 +225,14 @@ class ItemDetailViewModel(
     private var commentsJob: Job? = null
     private var refreshJob: Job? = null
 
+    /// Whether [ItemsSyncing.itemPageOpened] is owed its close.
+    private var pageOpen = false
+
     fun start() {
         stop()
         val id = itemID
+        sync.itemPageOpened(id)
+        pageOpen = true
         jobs += scope.launch {
             store.itemFlow(id).collect {
                 _item.value = it
@@ -268,6 +273,10 @@ class ItemDetailViewModel(
     }
 
     fun stop() {
+        if (pageOpen) {
+            sync.itemPageClosed(itemID)
+            pageOpen = false
+        }
         jobs.forEach { it.cancel() }; jobs.clear()
         _openableCommentConvoIDs.value = emptySet()
         commentsJob?.cancel(); commentsJob = null
