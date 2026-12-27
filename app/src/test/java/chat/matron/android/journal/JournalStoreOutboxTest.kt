@@ -239,6 +239,8 @@ class JournalStoreOutboxTest {
         val store = makeStore()
         store.outboxInsert("a", "c1", "ok", now = 1)
         store.outboxInsert("b", "c1", "ok", now = 2)
+        store.outboxMarkAttempt("a")
+        store.outboxMarkAttempt("b")
         store.insertHistory(listOf(ownText(5, "ok")))
         assertEquals(listOf("b"), store.outboxPending().map { it.localID })
         store.applyJournal(ownText(5, "ok"))
@@ -253,6 +255,7 @@ class JournalStoreOutboxTest {
     fun theReplayConfirmsASendItsEventDidNotConfirmAsHistory() = runBlocking {
         val store = makeStore()
         store.outboxInsert("a", "c1", "ok", now = 9_000)
+        store.outboxMarkAttempt("a")
         store.insertHistory(listOf(ownText(5, "ok")))
         assertEquals(listOf("a"), store.outboxPending().map { it.localID })
         store.applyJournal(ownText(5, "ok"))
