@@ -445,6 +445,33 @@ class ItemsSyncTest {
         rig.sync.stop()
     }
 
+    /// The list read that brought the newer copy stored it, so the next one
+    /// sees nothing newer: a thread refetch that failed is still owed.
+    @Test
+    fun anOpenItemsThreadIsRefetchedAgainAfterARefetchThatFailed() = runBlocking {
+        val api = FakeItems()
+        val rig = make(api)
+        rig.store.upsertItems(listOf(item("open", 1, 5_000)))
+        // No detail yet: the first refetch fails.
+        api.listResponses = listOf(ItemsPage(listOf(item("open", 1, 9_000)), null))
+        rig.sync.itemPageOpened("open")
+        rig.sync.start()
+        waitUntil { rig.states.subscriptionCount.value > 0 }
+        rig.states.value = SyncConnectionState.CatchingUp
+        waitUntil { api.itemCalls == 1 }
+        delay(100)
+        api.detail("open", item("open", 1, 9_000), emptyList())
+        api.listResponses = listOf(ItemsPage(listOf(item("open", 1, 9_000)), null))
+        rig.sync.refresh(ItemsScope.All)
+        waitUntil { api.itemCalls == 2 }
+        // It succeeded, so the read after that owes nothing.
+        api.listResponses = listOf(ItemsPage(listOf(item("open", 1, 9_000)), null))
+        rig.sync.refresh(ItemsScope.All)
+        delay(150)
+        assertEquals(2, api.itemCalls)
+        rig.sync.stop()
+    }
+
     /// A list read the catch-up started is cancelled and joined by stop():
     /// nothing it fetched lands after sign-out.
     @Test

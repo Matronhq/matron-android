@@ -60,6 +60,10 @@ internal const val CONVERSATION_MAX_PAGES = 3
 /// chat would answer, so none is sent.
 internal const val OPEN_SCREEN_FETCH_MIN_GAP = 500L
 
+/// The fetch ahead of the replay reads at most this many pages. If they do
+/// not reach back to the stored events, nothing is stored.
+internal const val OPEN_SCREEN_MAX_PAGES = 5
+
 /// Fetch attempts per open while the socket stays up. A reconnect's `cursor`
 /// frame starts afresh for whatever is still on screen.
 private const val CONVERSATION_CATCH_UP_ATTEMPTS = 4
@@ -862,18 +866,20 @@ class JournalSyncEngine(
         scope.launch { fetchOpenScreen(source, convoID, connection, epoch) }
     }
 
-    /// Fetches [convoID]'s newest events, back to what the mirror already
-    /// holds or for at most [CONVERSATION_MAX_PAGES] pages, and stores them
-    /// ahead of the replay.
+    /// Fetches [convoID]'s newest events back to what the mirror already
+    /// holds, and stores them ahead of the replay.
     ///
     /// The rows are written as history: the cursor stays where the replay has
     /// reached, so the replay still brings every event, these included
     /// ([JournalStore.applyJournal] writes over them without counting them
     /// again). On [SyncScope.FOR_YOU] the replay never carries the chat, and
     /// its own fetch after the replay ([catchUpConversation]) settles how far
-    /// the conversation is complete; this one only shows it sooner. If the
-    /// pages do not reach back to the stored events, the ones between are
-    /// missing until the replay (or that fetch) lands them.
+    /// the conversation is complete; this one only shows it sooner.
+    ///
+    /// Nothing is stored when [OPEN_SCREEN_MAX_PAGES] pages do not reach back
+    /// to the stored events: the newest ones would sit right under the old
+    /// ones in the timeline, as if nothing came between. The chat then waits
+    /// for the replay (or that fetch), as it did before.
     private suspend fun fetchOpenScreen(
         source: ConversationPageSource,
         convoID: String,
@@ -884,17 +890,32 @@ class JournalSyncEngine(
             val floor = if (_syncScope.value == SyncScope.FOR_YOU) store.syncedSeq(convoID) else store.cursor()
             val fetched = mutableListOf<JournalEvent>()
             var before: Long? = null
-            for (i in 0 until CONVERSATION_MAX_PAGES) {
+            var reaches = false
+            for (i in 0 until OPEN_SCREEN_MAX_PAGES) {
                 val page = source.messages(convoID, before, CONVERSATION_PAGE_SIZE).sortedBy { it.seq }
                 fetched.addAll(0, page)
                 val oldest = page.firstOrNull()
-                if (oldest == null || page.size < CONVERSATION_PAGE_SIZE || oldest.seq <= floor + 1) break
+                if (oldest == null || page.size < CONVERSATION_PAGE_SIZE || oldest.seq <= floor + 1) {
+                    reaches = true
+                    break
+                }
                 before = oldest.seq
             }
-            // A wipe or a newer socket since: these rows answer an older question.
-            if (synchronized(lock) { liveConnection !== connection || storeEpoch != epoch }) return
+            if (!reaches) return
             val ahead = fetched.filter { it.seq > floor }
-            if (ahead.isNotEmpty()) store.insertHistory(ahead)
+            if (ahead.isEmpty()) return
+            // Asked inside the write's transaction, so nothing lands between
+            // the answer and the write. A wipe or a newer socket since: these
+            // rows answer an older question. On For you only, the replay
+            // ended while this ran: the fetch that follows it decides what is
+            // stored from here, and may already have dropped events these
+            // rows would put back.
+            store.insertHistory(ahead, onlyIf = {
+                synchronized(lock) {
+                    liveConnection === connection && storeEpoch == epoch &&
+                        !(_syncScope.value == SyncScope.FOR_YOU && scopedReplayDone)
+                }
+            })
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {

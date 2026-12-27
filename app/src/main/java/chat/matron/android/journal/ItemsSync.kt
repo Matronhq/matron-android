@@ -211,6 +211,10 @@ class ItemsSync(
     private val pendingRefetches = LinkedHashSet<String>()
     /// Item pages on screen, by item id, counted: two screens can show one item.
     private val openItemPages = mutableMapOf<String, Int>()
+    /// Open items a list read brought a newer copy of, until a refetch of
+    /// the thread has succeeded: one that failed is tried again by the next
+    /// list read, which no longer sees a newer copy.
+    private val threadsOwed = mutableSetOf<String>()
     /// The workers taking [pendingRefetches], at most [REFETCH_WIDTH] at once,
     /// so a new item's refetch does not wait behind every other one.
     private val refetchWorkers = mutableSetOf<Job>()
@@ -270,7 +274,10 @@ class ItemsSync(
     override fun itemPageClosed(id: String) {
         synchronized(lock) {
             val left = (openItemPages[id] ?: return) - 1
-            if (left > 0) openItemPages[id] = left else openItemPages.remove(id)
+            if (left > 0) openItemPages[id] = left else {
+                openItemPages.remove(id)
+                threadsOwed.remove(id)
+            }
         }
     }
 
@@ -429,7 +436,12 @@ class ItemsSync(
                     stored == null || stored.updatedAt.isBefore(fetched.updatedAt)
                 }.map { it.id }
                 store.upsertItems(page.items)
-                newerOpen.forEach(::queueRefetch)
+                val owed = synchronized(lock) {
+                    threadsOwed += newerOpen
+                    threadsOwed.retainAll(openItemPages.keys)
+                    threadsOwed.toList()
+                }
+                owed.forEach(::queueRefetch)
                 for (i in page.items) if (newestSeen == null || i.updatedAt.isAfter(newestSeen)) newestSeen = i.updatedAt
                 pageCount += 1
                 val next = page.nextCursor
@@ -562,6 +574,7 @@ class ItemsSync(
             if (synchronized(lock) { localItemWrites[id] ?: 0 } != writesBefore) return
             store.upsertItems(listOf(detail.item))
             store.replaceComments(id, detail.comments)
+            synchronized(lock) { threadsOwed.remove(id) }
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (error: Throwable) {
