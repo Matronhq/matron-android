@@ -910,12 +910,15 @@ class JournalSyncEngine(
             // ended while this ran: the fetch that follows it decides what is
             // stored from here, and may already have dropped events these
             // rows would put back.
-            store.insertHistory(ahead, onlyIf = {
+            val stored = store.insertHistory(ahead, onlyIf = {
                 synchronized(lock) {
                     liveConnection === connection && storeEpoch == epoch &&
                         !(_syncScope.value == SyncScope.FOR_YOU && scopedReplayDone)
                 }
             })
+            // Shown now, so findable now. The replay indexes them again when
+            // it brings them, which writes over the same entries.
+            if (stored) indexFetched(ahead, emptyList())
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {

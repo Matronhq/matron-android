@@ -215,6 +215,10 @@ class ItemsSync(
     /// the thread has succeeded: one that failed is tried again by the next
     /// list read, which no longer sees a newer copy.
     private val threadsOwed = mutableSetOf<String>()
+    /// Counts the list reads that brought a newer copy of an item, by id. A
+    /// thread refetch that began before the latest of them may hold the
+    /// older thread, so only one that began after it settles what is owed.
+    private val newerCopies = mutableMapOf<String, Int>()
     /// The workers taking [pendingRefetches], at most [REFETCH_WIDTH] at once,
     /// so a new item's refetch does not wait behind every other one.
     private val refetchWorkers = mutableSetOf<Job>()
@@ -277,6 +281,7 @@ class ItemsSync(
             if (left > 0) openItemPages[id] = left else {
                 openItemPages.remove(id)
                 threadsOwed.remove(id)
+                newerCopies.remove(id)
             }
         }
     }
@@ -438,6 +443,7 @@ class ItemsSync(
                 store.upsertItems(page.items)
                 val owed = synchronized(lock) {
                     threadsOwed += newerOpen
+                    for (id in newerOpen) newerCopies[id] = (newerCopies[id] ?: 0) + 1
                     threadsOwed.retainAll(openItemPages.keys)
                     threadsOwed.toList()
                 }
@@ -564,6 +570,7 @@ class ItemsSync(
     private suspend fun refreshItemOnce(id: String) {
         try {
             val writesBefore = synchronized(lock) { localItemWrites[id] ?: 0 }
+            val copiesBefore = synchronized(lock) { newerCopies[id] ?: 0 }
             val detail = api.item(id)
             if (stopped) return
             // The server answered, so the tracker is there whatever we do with
@@ -574,7 +581,7 @@ class ItemsSync(
             if (synchronized(lock) { localItemWrites[id] ?: 0 } != writesBefore) return
             store.upsertItems(listOf(detail.item))
             store.replaceComments(id, detail.comments)
-            synchronized(lock) { threadsOwed.remove(id) }
+            synchronized(lock) { if ((newerCopies[id] ?: 0) == copiesBefore) threadsOwed.remove(id) }
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (error: Throwable) {

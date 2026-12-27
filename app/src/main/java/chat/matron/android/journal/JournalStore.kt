@@ -519,7 +519,9 @@ class JournalStore(
         // An item marker's `fallback_for` text twin is journal-authored under
         // the writer's sender, never a queued send — it must not confirm one.
         // Not when the same event already confirmed one as history.
-        val confirmedAsHistory = historyConfirmedSeqs.remove(event.seq)
+        // Read, not removed: this transaction can still roll back, and the
+        // replay then brings the event again.
+        val confirmedAsHistory = event.seq in historyConfirmedSeqs
         if (!confirmedAsHistory && event.sender == ownSender && event.type == JournalEventType.TEXT &&
             !event.isItemFallbackText()
         ) {
@@ -551,20 +553,20 @@ class JournalStore(
     /// Each conversation's read marker (see [refreshSummaries]).
     suspend fun readMarks(): Map<String, Long> = eventDao.readMarks().associate { it.id to it.readUpToSeq }
 
-    /// [onlyIf] is asked inside the transaction, and nothing is written when
-    /// it says no: a caller whose rows answer a question that a wipe or a
+    /// [onlyIf] is asked inside the transaction, and nothing is written (and
+    /// false is returned) when it says no: a caller whose rows answer a question that a wipe or a
     /// later fetch may have overtaken checks that here, where neither can
     /// land between the check and the write.
     suspend fun insertHistory(
         events: List<JournalEvent>,
         now: Long = System.currentTimeMillis(),
         onlyIf: (() -> Boolean)? = null,
-    ) {
+    ): Boolean {
         // [historyConfirmedSeqs] is not part of the transaction: a failure
         // undoes the outbox deletes, so it must take these back too.
         val confirmedHere = mutableListOf<Long>()
         try {
-            insertHistoryInTransaction(events, now, onlyIf, confirmedHere)
+            return insertHistoryInTransaction(events, now, onlyIf, confirmedHere)
         } catch (e: Throwable) {
             historyConfirmedSeqs.removeAll(confirmedHere.toSet())
             throw e
@@ -576,9 +578,11 @@ class JournalStore(
         now: Long,
         onlyIf: (() -> Boolean)?,
         confirmedHere: MutableList<Long>,
-    ) {
+    ): Boolean {
+        var written = false
         db.withTransaction {
             if (onlyIf != null && !onlyIf()) return@withTransaction
+            written = true
             // Only events stored by this call confirm a send below: one
             // already stored did so when it landed, and fetching it again (a
             // For you only chat opened twice) must not take a different,
