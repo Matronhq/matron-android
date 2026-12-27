@@ -325,7 +325,16 @@ class JournalStore(
                     lastSeq = c.lastSeq, snippet = c.snippet, createdAt = c.createdAt,
                     lastActivityTS = c.lastTS, muted = false, hidden = false,
                     readUpToSeq = if (resetLocalState) c.lastSeq else 0,
-                    unreadCount = if (adoptUnread) c.unreadCount ?: 0 else 0, parentConvoID = c.parentConvoID,
+                    // An open chat's newest events can be stored ahead of the
+                    // replay before the conversation has a row, and the replay
+                    // does not count an event that is already stored: a row
+                    // made here counts them.
+                    unreadCount = when {
+                        adoptUnread -> c.unreadCount ?: 0
+                        resetLocalState -> 0
+                        else -> recountUnread(c.id, 0)
+                    },
+                    parentConvoID = c.parentConvoID,
                     agentDeviceID = c.agentDeviceID,
                     participants = c.participants?.let(ConversationEntity::encodeParticipants),
                     participantConvos = c.participantConvos?.let(ConversationEntity::encodeParticipantConvos),
@@ -551,6 +560,23 @@ class JournalStore(
         now: Long = System.currentTimeMillis(),
         onlyIf: (() -> Boolean)? = null,
     ) {
+        // [historyConfirmedSeqs] is not part of the transaction: a failure
+        // undoes the outbox deletes, so it must take these back too.
+        val confirmedHere = mutableListOf<Long>()
+        try {
+            insertHistoryInTransaction(events, now, onlyIf, confirmedHere)
+        } catch (e: Throwable) {
+            historyConfirmedSeqs.removeAll(confirmedHere.toSet())
+            throw e
+        }
+    }
+
+    private suspend fun insertHistoryInTransaction(
+        events: List<JournalEvent>,
+        now: Long,
+        onlyIf: (() -> Boolean)?,
+        confirmedHere: MutableList<Long>,
+    ) {
         db.withTransaction {
             if (onlyIf != null && !onlyIf()) return@withTransaction
             // Only events stored by this call confirm a send below: one
@@ -574,7 +600,10 @@ class JournalStore(
                 val confirmed = e.body()?.let {
                     deleteFirstMatchingInTransaction(e.convoID, it, journaledAtMs = e.ts.toEpochMilli())
                 }
-                if (confirmed != null) historyConfirmedSeqs.add(e.seq)
+                if (confirmed != null) {
+                    confirmedHere += e.seq
+                    historyConfirmedSeqs.add(e.seq)
+                }
             }
             // Paginated rows can include unread messages (e.g. the refill after
             // a snapshot_required wipe). Live applyJournal counts unread

@@ -465,6 +465,17 @@ class SyncScopeTest {
     }
 
     @Test
+    fun eventsStoredAheadAreCountedWhenASummaryMakesTheConversation() = runBlocking {
+        val store = seededStore()
+        store.insertHistory(listOf(event(30, convo = "new"), event(31, convo = "new")))
+        store.refreshSummaries(listOf(ConvoSummaryDTO("new", "", "running", 31, "", 0)))
+        assertEquals(2, store.conversation("new")!!.unreadCount)
+        assertTrue(store.applyJournal(event(30, convo = "new")))
+        assertTrue(store.applyJournal(event(31, convo = "new")))
+        assertEquals(2, store.conversation("new")!!.unreadCount)
+    }
+
+    @Test
     fun theFetchAheadStopsAtWhatTheMirrorHolds() = runBlocking {
         // 450 events in the chat since the cursor: three pages of 200 reach it.
         val pages = FakePages((1L..450L).map { event(it * 4) })
