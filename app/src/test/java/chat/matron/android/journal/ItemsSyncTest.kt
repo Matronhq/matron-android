@@ -464,6 +464,7 @@ class ItemsSyncTest {
         api.listResponses = listOf(ItemsPage(listOf(item("open", 1, 9_000)), null))
         rig.sync.refresh(ItemsScope.All)
         waitUntil { api.itemCalls == 2 }
+        delay(150)
         // It succeeded, so the read after that owes nothing.
         api.listResponses = listOf(ItemsPage(listOf(item("open", 1, 9_000)), null))
         rig.sync.refresh(ItemsScope.All)

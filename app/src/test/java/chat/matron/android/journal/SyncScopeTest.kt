@@ -485,6 +485,7 @@ class SyncScopeTest {
         engine.setViewing("c1")
         engine.beginSync()
         waitUntil { store.events("c1").size == 450 }
+        assertEquals(450, store.events("c1").size)
         assertEquals(3, pages.calls.size)
         engine.endSync()
     }

@@ -521,7 +521,7 @@ class JournalStore(
         // Not when the same event already confirmed one as history.
         // Read, not removed: this transaction can still roll back, and the
         // replay then brings the event again.
-        val confirmedAsHistory = event.seq in historyConfirmedSeqs
+        val confirmedAsHistory = alreadyStored && event.seq in historyConfirmedSeqs
         if (!confirmedAsHistory && event.sender == ownSender && event.type == JournalEventType.TEXT &&
             !event.isItemFallbackText()
         ) {
@@ -630,6 +630,7 @@ class JournalStore(
                 )
             }
         }
+        return written
     }
 
     // MARK: Reads

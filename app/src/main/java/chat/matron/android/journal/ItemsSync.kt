@@ -218,6 +218,8 @@ class ItemsSync(
     /// Counts the list reads that brought a newer copy of an item, by id. A
     /// thread refetch that began before the latest of them may hold the
     /// older thread, so only one that began after it settles what is owed.
+    /// Kept when the page closes: a refetch still out must not see the
+    /// count return to the value it started from.
     private val newerCopies = mutableMapOf<String, Int>()
     /// The workers taking [pendingRefetches], at most [REFETCH_WIDTH] at once,
     /// so a new item's refetch does not wait behind every other one.
@@ -281,7 +283,6 @@ class ItemsSync(
             if (left > 0) openItemPages[id] = left else {
                 openItemPages.remove(id)
                 threadsOwed.remove(id)
-                newerCopies.remove(id)
             }
         }
     }
