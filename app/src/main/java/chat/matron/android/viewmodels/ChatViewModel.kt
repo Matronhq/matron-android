@@ -17,6 +17,7 @@ import chat.matron.android.events.CoordinatorConsentBadge
 import chat.matron.android.events.SessionStopState
 import chat.matron.android.events.SpawnOutcome
 import chat.matron.android.models.MatronDebug
+import chat.matron.android.journal.PendingPromptReply
 import chat.matron.android.journal.AgentChatDecision
 import chat.matron.android.journal.AgentSpawnAnswering
 import chat.matron.android.journal.GrantAnswering
@@ -463,6 +464,14 @@ class ChatViewModel(
     private var statusTask: Job? = null
     private var sessionStateTask: Job? = null
     private var connectionTask: Job? = null
+    private var pendingRepliesTask: Job? = null
+
+    private val _pendingPromptReplies = MutableStateFlow<List<PendingPromptReply>>(emptyList())
+
+    /// Answers to this chat's prompts that have not reached the journal yet.
+    /// Observed by the chat screen so a card's "Waiting to send" note goes
+    /// when its answer is delivered.
+    val pendingPromptReplies: StateFlow<List<PendingPromptReply>> = _pendingPromptReplies.asStateFlow()
     private var fetchingLatestTask: Job? = null
 
     /// The chat's newest events are being fetched because it was opened (For
@@ -1640,6 +1649,11 @@ class ChatViewModel(
             }
         }
 
+        pendingRepliesTask?.cancel()
+        pendingRepliesTask = scope.launch {
+            timeline.pendingPromptReplies().collect { _pendingPromptReplies.value = it }
+        }
+
         fetchingLatestTask?.cancel()
         fetchingLatestTask = scope.launch {
             timeline.isFetchingLatest().collect { fetching ->
@@ -1671,6 +1685,8 @@ class ChatViewModel(
         sessionStateTask = null
         connectionTask?.cancel()
         connectionTask = null
+        pendingRepliesTask?.cancel()
+        pendingRepliesTask = null
         fetchingLatestTask?.cancel()
         fetchingLatestTask = null
         _isFetchingLatest.value = false
@@ -2035,6 +2051,14 @@ class ChatViewModel(
                 if (kind is TimelineItem.Kind.Text) return kind.body
             }
         }
+        // An answer of this device's that the journal does not have yet.
+        _pendingPromptReplies.value.firstOrNull { it.targetSeq.toString() == promptEventID }?.let { pending ->
+            return pendingAnswerSummary(
+                answer = pending.choice?.let { mapValuesToLabels(it.split(", "), promptEventID) } ?: pending.text,
+                refusedReason = pending.refusedReason,
+                written = pending.attempts > 0,
+            )
+        }
         // Release-resolved queue card: name the action via the card's own
         // option labels ("⚡ Send all now"). An `expired` release matches no
         // option and shows the generic resolved state — "You chose: expired"
@@ -2093,6 +2117,16 @@ class ChatViewModel(
     }
 
     companion object {
+        /// What an answered card says while its answer has not reached the
+        /// journal: the answer, and that it is waiting (or was refused).
+        /// Once written to a connection it reads as any answer does.
+        internal fun pendingAnswerSummary(answer: String?, refusedReason: String?, written: Boolean): String? = when {
+            refusedReason != null -> "Not sent: $refusedReason"
+            written -> answer
+            answer.isNullOrEmpty() -> "Waiting to send"
+            else -> "$answer · Waiting to send"
+        }
+
         private const val EDITED_LABEL = "✎ Edited"
         private const val EDITED_RELEASE_ACTION = "edited"
 
