@@ -372,7 +372,8 @@ class ItemsSync(
         synchronized(lock) {
             stopped = true
             toJoin = listOfNotNull(markerJob, stateJob, retryJob) +
-                inFlightRefreshes.values + inFlightRefetches.values + drainJobs + refetchWorkers + launchedRefreshes
+                inFlightRefreshes.values + inFlightRefetches.values + drainJobs + refetchWorkers + launchedRefreshes +
+                tapsInFlight.values
             pendingRefetches.clear()
             markerJob = null; stateJob = null; retryJob = null
             // Sign-out wipes the store, so no local write survives to defend.
@@ -684,13 +685,35 @@ class ItemsSync(
         if (stopped) throw CancellationException("The tracker sync has stopped.")
         // On this sync's own scope: a caller that goes away (the screen
         // closing) stops waiting, but a request already on its way is not
-        // cut off with its outcome unknown and unrecorded.
-        scope.async {
-            val result = api.tapItemNow(itemID, label, localID)
-            applyTapResult(result.item, result.comment, result.link, result.askId)
-            refreshItem(itemID)
-        }.await()
+        // cut off with its outcome unknown and unrecorded. One answer per
+        // item at a time: a second tap while the first is still on its way
+        // is refused here, never sent beside it. [stop] cancels and waits
+        // for it like any other request of this sync.
+        lateinit var work: Deferred<Unit>
+        synchronized(lock) {
+            if (stopped) throw CancellationException("The tracker sync has stopped.")
+            if (tapsInFlight[itemID]?.isActive == true) throw TapInFlight()
+            work = scope.async(start = CoroutineStart.LAZY) {
+                try {
+                    val result = api.tapItemNow(itemID, label, localID)
+                    if (stopped) return@async
+                    applyTapResult(result.item, result.comment, result.link, result.askId)
+                    refreshItem(itemID)
+                } finally {
+                    synchronized(lock) { if (tapsInFlight[itemID] === work) tapsInFlight.remove(itemID) }
+                }
+            }
+            tapsInFlight[itemID] = work
+        }
+        work.start()
+        work.await()
     }
+
+    /// Consent answers on their way ([sendTapNow]), by item. Guarded by `lock`.
+    private val tapsInFlight = mutableMapOf<String, Deferred<Unit>>()
+
+    /// A second answer was tapped while the first is still being sent.
+    class TapInFlight : Exception("Your answer is still being sent.")
 
     override suspend fun retryComment(localID: String) {
         if (stopped) return
@@ -912,10 +935,12 @@ class ItemsSync(
                             // shows this very answer (and may have closed the
                             // item for it): send again with the same key,
                             // which the journal answers without applying twice.
-                            val landed = row.attempts > 0 && isAlreadyTheAnswer(payload, detail)
+                            val seen = payload.action == TrackerItem.SEEN_ACTION && payload.replyTo == null
+                            // A closed notice has been read, here or elsewhere:
+                            // a Seen for it has nothing left to do.
+                            val landed = !seen && row.attempts > 0 && isAlreadyTheAnswer(payload, detail)
                             val stale = if (landed) null else staleTapReason(payload, detail)
                             if (stale != null) {
-                                val seen = payload.action == TrackerItem.SEEN_ACTION && payload.replyTo == null
                                 if (seen && stale == TAP_CLOSED) {
                                     // Already read elsewhere: nothing to tell.
                                     store.itemOutboxDelete(row.localID)
@@ -1013,7 +1038,11 @@ class ItemsSync(
 
         /// The words for a consent answer that did not go ([sendTapNow]).
         fun consentTapFailure(error: Throwable): String =
-            if (error is JournalApiError.Transport) CONSENT_NEEDS_CONNECTION else rejectionReason(error)
+            when (error) {
+                is JournalApiError.Transport -> CONSENT_NEEDS_CONNECTION
+                is TapInFlight -> error.message ?: "Your answer is still being sent."
+                else -> rejectionReason(error)
+            }
 
         const val TAP_CLOSED = "Not sent: this was closed before your answer could go."
         const val TAP_ANSWERED = "Not sent: this was already answered."

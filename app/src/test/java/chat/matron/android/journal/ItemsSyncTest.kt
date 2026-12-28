@@ -653,6 +653,52 @@ class ItemsSyncTest {
         rig.sync.stop()
     }
 
+    /// The notice was closed with Seen as its answer (read elsewhere, or by
+    /// this tap's own first try): the waiting Seen is dropped, not posted again.
+    @Test
+    fun aSeenTapThatWaitedOnANoticeAlreadySeenIsNotPostedAgain() = runBlocking {
+        val api = FakeItems(); val rig = make(api)
+        val notice = question(actions = listOf(TrackerItem.SEEN_ACTION)).copy(kind = ItemKind.NOTICE)
+        tapOfflineThenReconnect(
+            api, rig, notice, notice.copy(state = ItemState.CLOSED, awaiting = null, chosenAction = TrackerItem.SEEN_ACTION),
+            label = TrackerItem.SEEN_ACTION,
+        )
+        waitUntil { rig.store.itemOutboxRows("it_1").isEmpty() }
+        assertEquals(1, api.commentTaps.size)
+        rig.sync.stop()
+    }
+
+    /// A consent answer still on its way: a second tap is refused, the
+    /// caller going away does not stop the first, and stopping the sync does.
+    @Test
+    fun oneConsentAnswerAtATimeAndStopEndsIt() = runBlocking {
+        val api = FakeItems(); val rig = make(api)
+        rig.store.upsertItems(listOf(question(actions = listOf("Approve", "Decline")).copy(labels = listOf(TrackerItem.CONSENT_LABEL))))
+        rig.sync.start()
+        api.blockNextComment = true
+        val first = launch(Dispatchers.Default) { runCatching { rig.sync.sendTapNow("it_1", "L1", "Approve") } }
+        waitUntil { api.isCommentGated }
+
+        val second = runCatching { rig.sync.sendTapNow("it_1", "L2", "Decline") }.exceptionOrNull()
+        assertTrue(second is ItemsSync.TapInFlight)
+        assertEquals("Your answer is still being sent.", ItemsSync.consentTapFailure(second!!))
+
+        // The screen that asked goes away: the request itself goes on.
+        first.cancel(); first.join()
+        assertTrue(api.isCommentGated)
+        api.releaseCommentGate()
+        waitUntil { api.commentCalls.size == 1 }
+        assertEquals(listOf("L1"), api.commentCalls.map { it.second })
+
+        // Signing out ends one that is still in flight before returning.
+        api.blockNextComment = true
+        val third = launch(Dispatchers.Default) { runCatching { rig.sync.sendTapNow("it_2", "L3", "Approve") } }
+        waitUntil { api.isCommentGated }
+        rig.sync.stop()
+        third.join()
+        assertEquals("the stopped request never completed", 1, api.commentCalls.size)
+    }
+
     @Test
     fun aSeenTapThatWaitedOnANoticeThatChangedIsKeptAsFailed() = runBlocking {
         val api = FakeItems(); val rig = make(api)

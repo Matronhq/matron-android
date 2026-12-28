@@ -462,6 +462,9 @@ class ItemsPanelViewModel(
             // Answered: the row stays hidden until the list itself drops it.
             true
         } catch (cancel: CancellationException) {
+            // Only the wait was called off (the screen closed): the request
+            // goes on. The row comes back; a tap on it while that answer is
+            // still on its way is refused, never sent as a second answer.
             answerPending = answerPending - item.id
             publishAwaitingYou()
             throw cancel
