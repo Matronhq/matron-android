@@ -42,6 +42,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -627,6 +629,13 @@ class JournalSyncEngine(
         runCatching { store.outboxPending().isNotEmpty() || store.mediaOutboxPending().isNotEmpty() }
             .getOrDefault(false)
 
+    /// Whether any queued text message is still waiting. The share screen
+    /// waits on this alone before it closes: its own attachments are sent
+    /// directly, and an attachment queued earlier keeps its place in the
+    /// queue and uploads on the next run rather than holding the screen.
+    suspend fun hasPendingTextOutbox(): Boolean =
+        runCatching { store.outboxPending().isNotEmpty() }.getOrDefault(false)
+
     /// Whether any queued attachment is still waiting (uploads take longer
     /// than text, so the background catch-up gives them more time).
     suspend fun hasPendingMediaOutbox(): Boolean =
@@ -815,8 +824,11 @@ class JournalSyncEngine(
     /// typed after a voice note never arrives ahead of it; other
     /// conversations are not held. A failed row holds nothing.
     private suspend fun nextQueuedSend(): QueuedSend? {
-        val texts = runCatching { store.outboxPending() }.getOrDefault(emptyList())
-        val media = runCatching { store.mediaOutboxPending() }.getOrDefault(emptyList())
+        // A queue that cannot be read is not an empty one: with only half
+        // the picture a later message could go out ahead of an earlier one.
+        // Nothing is sent this pass; the next flush reads again.
+        val texts = runCatching { store.outboxPending() }.getOrNull() ?: return null
+        val media = runCatching { store.mediaOutboxPending() }.getOrNull() ?: return null
         val sent = synchronized(lock) { sentOnThisConnection.toSet() }
         var t = 0
         var m = 0
@@ -892,7 +904,11 @@ class JournalSyncEngine(
         var freshIndex = 0
         val rows = mutableListOf<MediaOutboxEntity>()
         val moved = mutableListOf<Pair<String, File>>()
-        mediaQueueMutex.withLock {
+        // Moving the files in and writing their rows is one step that a
+        // cancelled caller cannot split: either every file is back where it
+        // was, or the rows are stored and name them.
+        mediaQueueMutex.withLock { withContext(NonCancellable) {
+            var stored = false
             try {
                 attachments.forEachIndexed { position, attachment ->
                     val localID = UUID.randomUUID().toString()
@@ -914,11 +930,13 @@ class JournalSyncEngine(
                     )
                 }
                 store.mediaOutboxInsert(rows)
+                stored = true
             } catch (e: Throwable) {
-                moved.forEach { (name, from) -> runCatching { files.putBack(name, from) } }
+                // Never once the rows are stored: they name these files.
+                if (!stored) moved.forEach { (name, from) -> runCatching { files.putBack(name, from) } }
                 throw e
             }
-        }
+        } }
         if (synchronized(lock) { liveConnection } != null) {
             scope.launch { uploadQueuedMedia() }
         } else {
@@ -965,7 +983,12 @@ class JournalSyncEngine(
         val upload = mediaUploader ?: return
         val files = store.mediaOutboxFiles ?: return
         while (synchronized(lock) { liveConnection } != null) {
-            val rows = runCatching { store.mediaOutboxPending() }.getOrDefault(emptyList())
+            val rows = runCatching { store.mediaOutboxPending() }.getOrNull()
+            if (rows == null) {
+                // The queue could not be read: not the same as empty.
+                scheduleMediaUploadRetry()
+                return
+            }
             val next = rows.firstOrNull { it.blobRef == null } ?: return
             val file = files.file(next.file)
             try {
@@ -2462,6 +2485,9 @@ internal fun isRefusedUpload(error: Throwable): Boolean {
         is JournalApiError.Http -> api.status in 400..499 && api.status != 408 && api.status != 429
         is JournalApiError.Transport, JournalApiError.RateLimited, is JournalApiError.LockedOut,
         JournalApiError.Unauthenticated -> false
+        // The whole account is locked: nothing is wrong with the file. It
+        // waits and uploads once the lock is cleared.
+        is JournalApiError.AccountLocked -> false
         else -> true
     }
 }

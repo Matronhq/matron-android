@@ -185,6 +185,8 @@ class JournalTimelineServiceMediaQueueTest {
         refuse = false
         service.retrySend(failed.id)
         waitUntil { socket.sent.any { it.contains("\"blob_ref\":\"b9\"") } }
+        // The timeline follows the store a moment behind the socket write.
+        waitUntil { snapshots.last().single().sendState == TimelineSendState.Sending }
         assertEquals(TimelineSendState.Sending, snapshots.last().single().sendState)
         job.cancel()
         engine.endSync()

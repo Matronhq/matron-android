@@ -9,6 +9,8 @@ import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -191,12 +193,36 @@ class JournalSyncEngineMediaOutboxTest {
         engine.endSync()
     }
 
+    /// A caller cancelled while its attachments are being queued never
+    /// leaves rows whose files were handed back: either the files are back
+    /// with nothing queued, or the rows are stored with their files.
+    @Test
+    fun aCancelledSendNeverLeavesRowsWithoutTheirFiles() = runBlocking {
+        val store = seededStore()
+        val engine = makeEngine(store, FakeConnector(emptyList()), Uploader())
+        repeat(20) {
+            val note = voiceNote()
+            val job = launch(Dispatchers.Default) { runCatching { engine.sendMedia("c1", listOf(note), caption = null) } }
+            job.cancel()
+            job.join()
+            val rows = store.mediaOutboxPending()
+            if (rows.isEmpty()) {
+                assertTrue("nothing queued: the file is still the caller's", note.file.exists())
+            } else {
+                assertFalse(note.file.exists())
+                assertTrue("queued: its file is in the queue", rows.all { File(queueDir, it.file).exists() })
+                rows.forEach { engine.discardOutboxItem(it.localID) }
+            }
+        }
+    }
+
     @Test
     fun aServerErrorOnUploadIsNotARefusal() {
         assertFalse(isRefusedUpload(JournalApiError.Http(500, "boom")))
         assertFalse(isRefusedUpload(JournalApiError.Http(408, "slow")))
         assertFalse(isRefusedUpload(JournalApiError.RateLimited))
         assertFalse(isRefusedUpload(JournalApiError.Transport("no route")))
+        assertFalse("a locked account says nothing about the file", isRefusedUpload(JournalApiError.AccountLocked(AccountLock(null, false))))
         assertFalse(isRefusedUpload(java.io.IOException("reset")))
         assertTrue(isRefusedUpload(JournalApiError.Http(413, "too large")))
         assertTrue(isRefusedUpload(JournalApiError.Forbidden))

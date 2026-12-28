@@ -893,7 +893,10 @@ class AppDependencies(
     }
 
     /** Whether the session's offline outbox still holds unsent messages (the share screen waits on it). */
-    suspend fun hasPendingOutbox(session: UserSession): Boolean = core(session).engine.hasPendingOutbox()
+    suspend fun hasPendingOutbox(session: UserSession): Boolean = core(session).engine.hasPendingTextOutbox()
+
+    /** Whether a queued photo, file or voice note is still to be sent. */
+    suspend fun hasPendingMediaOutbox(session: UserSession): Boolean = core(session).engine.hasPendingMediaOutbox()
 
     fun chatService(session: UserSession): ChatService {
         val core = core(session)

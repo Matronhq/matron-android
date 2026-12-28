@@ -92,7 +92,9 @@ class OutboxCatchUpWorker(
         /**
          * One extra run as soon as there is a network, for a message queued
          * with no connection: the periodic run may be most of fifteen
-         * minutes away. Kept if one is already waiting.
+         * minutes away. One already waiting is replaced by this one (the
+         * same thing); one already running is followed by this one, so a
+         * message queued as that run winds down still gets its own.
          */
         fun flushWhenOnline(context: Context) {
             val request = OneTimeWorkRequestBuilder<OutboxCatchUpWorker>()
@@ -101,7 +103,7 @@ class OutboxCatchUpWorker(
                 )
                 .build()
             WorkManager.getInstance(context)
-                .enqueueUniqueWork(FLUSH_NAME, ExistingWorkPolicy.KEEP, request)
+                .enqueueUniqueWork(FLUSH_NAME, ExistingWorkPolicy.APPEND_OR_REPLACE, request)
         }
 
         private const val FLUSH_NAME = "chat.matron.outbox-flush"

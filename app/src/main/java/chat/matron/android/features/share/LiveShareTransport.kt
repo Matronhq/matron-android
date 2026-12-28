@@ -82,12 +82,21 @@ class LiveShareTransport(
             // no-op on a running engine, so stopping it now would leave the
             // visible app offline.
             if (isAppVisible()) return@launch
+            // An attachment queued earlier may be uploading over this
+            // connection: let it finish (as a background run would) rather
+            // than cut it off. The screen itself has already closed.
+            withTimeoutOrNull(QUEUED_MEDIA_BUDGET_MS) {
+                while (deps.hasPendingMediaOutbox(session) && !isAppVisible()) delay(500)
+            }
+            if (isAppVisible()) return@launch
             val sync = deps.syncService(session)
             if (sync.isRunning()) sync.stop()
         }
     }
 
     private companion object {
+        /** How long a queued attachment may keep the connection after a share. */
+        const val QUEUED_MEDIA_BUDGET_MS = 120_000L
         val background = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     }
 }
