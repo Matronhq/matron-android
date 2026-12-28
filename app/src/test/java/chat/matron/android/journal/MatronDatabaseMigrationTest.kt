@@ -944,6 +944,39 @@ class MatronDatabaseMigrationTest {
         }
     }
 
+    /// MIGRATION_22_23: the queue of attachments waiting to be sent is a new
+    /// table; a text message queued before the upgrade is still there.
+    @Test
+    fun migratesToV23AndAttachmentsCanBeQueued() = runBlocking {
+        val file = File.createTempFile("migration-test-v8-v23", ".sqlite").also { it.delete() }
+        buildV8(file)
+        SQLiteDatabase.openOrCreateDatabase(file, null).use { db ->
+            db.execSQL("INSERT INTO outbox VALUES ('T_old', 'c1', 'queued before', 1, 'queued', 0, NULL)")
+        }
+        val database = MatronDatabase.open(context, file)
+        try {
+            val store = JournalStore(database, ownSender = "user:alice")
+            assertEquals(listOf("T_old"), store.outboxPending().map { it.localID })
+            assertTrue(store.mediaOutboxPending().isEmpty())
+            store.mediaOutboxInsert(
+                listOf(
+                    chat.matron.android.journal.db.MediaOutboxEntity(
+                        localID = "M1", convoID = "c1", createdAt = 2, position = 0, file = "M1.m4a", type = "file",
+                        name = "voice-note.m4a", contentType = "audio/mp4", size = 3, caption = "hi",
+                        batchID = null, batchIndex = null, batchTotal = null, blobRef = null,
+                        state = "queued", attempts = 0, lastError = null,
+                    )
+                )
+            )
+            store.mediaOutboxSetBlobRef("M1", "b1")
+            assertEquals("b1", store.mediaOutboxPending().single().blobRef)
+            assertTrue("index_media_outbox_convo_id" in indexNames(database, "media_outbox"))
+        } finally {
+            database.close()
+            file.delete()
+        }
+    }
+
     /// `open(onOpened:)` reports how long the migration chain took on the
     /// open that ran it (the launch timeline's nested `migration` interval)
     /// and `null` on a later open of the same, now up-to-date file.

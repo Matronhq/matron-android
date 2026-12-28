@@ -92,6 +92,8 @@ fun TimelineItemView(
     item: TimelineItem,
     resolveImage: ((String) -> ByteArray?)? = null,
     onRetry: ((String) -> Unit)? = null,
+    /// Discards an unsent own-message (offered on a failed send).
+    onDiscard: ((String) -> Unit)? = null,
     onTapImage: ((Any) -> Unit)? = null,
     onTapFile: ((FileTap) -> Unit)? = null,
     /// Save for a file attachment (the chip's Save button). `null` draws the
@@ -190,6 +192,7 @@ fun TimelineItemView(
             SendStateIndicator(
                 state = sendStateGlyphFrom(item.sendState),
                 onRetry = onRetry?.let { handler -> { handler(item.id) } },
+                onDiscard = onDiscard?.let { handler -> { handler(item.id) } },
                 modifier = Modifier.padding(horizontal = 16.dp),
             )
         }
@@ -262,7 +265,14 @@ private fun RenderedBody(
             val isExpired = attachmentIsExpired(kind.expired, kind.url, isMediaUnavailable)
             // A reaped image never resolves — don't kick off fetches for it,
             // and say so instead of showing a forever-loading placeholder.
-            val model = if (isExpired) null else kind.url?.let { url -> resolveImage?.invoke(url) }
+            // A queued image is drawn from the device's own copy; there is
+            // nothing to fetch, and nothing in the gallery to open yet.
+            val localFile = queuedImageFile(kind.url)
+            val model = when {
+                localFile != null -> localFile
+                isExpired -> null
+                else -> kind.url?.let { url -> resolveImage?.invoke(url) }
+            }
             MessageBubble(style = style, timestamp = item.timestamp, sender = avatarSender) {
                 AttachmentImage(
                     model = model,
@@ -270,7 +280,7 @@ private fun RenderedBody(
                     caption = kind.caption,
                     // The URL rides along so the viewer can find this image in
                     // the conversation's gallery (apple #175).
-                    onTap = if (model != null && onTapImage != null) ({ onTapImage(TappedImage(kind.url, model, kind.name)) }) else null,
+                    onTap = if (localFile == null && model != null && onTapImage != null) ({ onTapImage(TappedImage(kind.url, model, kind.name)) }) else null,
                 )
             }
         }
@@ -676,6 +686,13 @@ fun timelineAvatarSender(item: TimelineItem, hasMultipleSenders: Boolean): Strin
 fun timelineDisplayName(senderID: String): String {
     val withoutSigil = if (senderID.startsWith("@")) senderID.drop(1) else senderID
     return withoutSigil.split(":").firstOrNull()?.takeIf { it.isNotEmpty() } ?: senderID
+}
+
+/// The file behind a queued image's `file:` URL (see
+/// `JournalTimelineService.pendingMediaItem`), or null for any other URL.
+internal fun queuedImageFile(url: String?): java.io.File? {
+    if (url == null || !url.startsWith("file:")) return null
+    return runCatching { java.io.File(java.net.URI(url)) }.getOrNull()
 }
 
 /// What a timeline image tap hands up: the resolved Coil model plus the

@@ -10,6 +10,7 @@ import chat.matron.android.journal.db.ItemCommentEntity
 import chat.matron.android.journal.db.ItemEntity
 import chat.matron.android.journal.db.ItemOutboxEntity
 import chat.matron.android.journal.db.MatronDatabase
+import chat.matron.android.journal.db.MediaOutboxEntity
 import chat.matron.android.journal.db.MetaEntity
 import chat.matron.android.journal.db.MilestoneEntity
 import chat.matron.android.journal.db.MissionConversationEntity
@@ -63,12 +64,16 @@ interface MediaBrowserStoreReading {
 class JournalStore(
     private val db: MatronDatabase,
     private val ownSender: String,
+    /// Where queued attachments' files live. A row's file is deleted with the
+    /// row. `null` (hosts that queue no media) deletes rows only.
+    val mediaOutboxFiles: MediaOutboxFiles? = null,
 ) : MediaBrowserStoreReading, MaintenanceSweeping, ItemsStoreReading, TrackerItemNumberReading, MissionsStoreReading,
     ArchiveStoring {
     private val conversationDao = db.conversationDao()
     private val eventDao = db.eventDao()
     private val metaDao = db.metaDao()
     private val outboxDao = db.outboxDao()
+    private val mediaOutboxDao = db.mediaOutboxDao()
     private val agentDao = db.agentDao()
     private val summaryEntryDao = db.summaryEntryDao()
     private val itemDao = db.itemDao()
@@ -358,7 +363,7 @@ class JournalStore(
     /// tombstone rules run against — injectable for tests only.
     suspend fun applyJournal(event: JournalEvent, now: Long = System.currentTimeMillis()): Boolean {
         if (failApplyForTesting?.invoke(event.seq) == true) throw JournalStoreWriteException()
-        return db.withTransaction { applyOneInTransaction(event, now) }
+        return removingConfirmedMediaFiles { db.withTransaction { applyOneInTransaction(event, now) } }
     }
 
     /// Applies a reconnect-replay batch inside ONE transaction (port of
@@ -374,10 +379,12 @@ class JournalStore(
         now: Long = System.currentTimeMillis(),
     ): List<JournalEvent> {
         if (events.isEmpty()) return emptyList()
-        return db.withTransaction {
-            events.filter { event ->
-                if (failApplyForTesting?.invoke(event.seq) == true) throw JournalStoreWriteException()
-                applyOneInTransaction(event, now)
+        return removingConfirmedMediaFiles {
+            db.withTransaction {
+                events.filter { event ->
+                    if (failApplyForTesting?.invoke(event.seq) == true) throw JournalStoreWriteException()
+                    applyOneInTransaction(event, now)
+                }
             }
         }
     }
@@ -527,8 +534,16 @@ class JournalStore(
         ) {
             event.body()?.let { deleteFirstMatchingInTransaction(event.convoID, it) }
         }
+        // The same for a queued attachment: the own file or image event
+        // carrying its upload is that send landing.
+        if (!confirmedAsHistory && event.isOwnMedia()) {
+            event.payload.stringOrNull("blob_ref")?.let { confirmMediaInTransaction(event.convoID, it) }
+        }
         return true
     }
+
+    private fun JournalEvent.isOwnMedia(): Boolean =
+        sender == ownSender && (type == JournalEventType.FILE || type == JournalEventType.IMAGE)
 
     // MARK: History
 
@@ -566,7 +581,7 @@ class JournalStore(
         // undoes the outbox deletes, so it must take these back too.
         val confirmedHere = mutableListOf<Long>()
         try {
-            return insertHistoryInTransaction(events, now, onlyIf, confirmedHere)
+            return removingConfirmedMediaFiles { insertHistoryInTransaction(events, now, onlyIf, confirmedHere) }
         } catch (e: Throwable) {
             historyConfirmedSeqs.removeAll(confirmedHere.toSet())
             throw e
@@ -600,6 +615,16 @@ class JournalStore(
             // same confirmation-delete here, timestamp-guarded so genuinely
             // old history can't eat a fresh queued send.
             for (e in inserted) {
+                if (e.isOwnMedia()) {
+                    val confirmed = e.payload.stringOrNull("blob_ref")?.let {
+                        confirmMediaInTransaction(e.convoID, it, journaledAtMs = e.ts.toEpochMilli())
+                    }
+                    if (confirmed != null) {
+                        confirmedHere += e.seq
+                        historyConfirmedSeqs.add(e.seq)
+                    }
+                    continue
+                }
                 if (e.sender != ownSender || e.type != JournalEventType.TEXT || e.isItemFallbackText()) continue
                 val confirmed = e.body()?.let {
                     deleteFirstMatchingInTransaction(e.convoID, it, journaledAtMs = e.ts.toEpochMilli())
@@ -1037,8 +1062,88 @@ class JournalStore(
         db.withTransaction {
             outboxDao.deleteAll()
             itemOutboxDao.deleteAll()
+            mediaOutboxDao.deleteAll()
+        }
+        mediaOutboxFiles?.removeAll()
+    }
+
+    // MARK: Media outbox
+
+    /// Files of rows removed inside a transaction, deleted once it is over
+    /// (see [removingConfirmedMediaFiles]).
+    private val removedMediaFiles: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    /// Runs [block] (a transaction that may confirm queued attachments), then
+    /// deletes the files of the rows it removed. A file is deleted only when
+    /// no row names it any more, so a transaction that rolled back keeps its
+    /// files.
+    private suspend fun <T> removingConfirmedMediaFiles(block: suspend () -> T): T {
+        try {
+            return block()
+        } finally {
+            if (removedMediaFiles.isNotEmpty()) {
+                val names = removedMediaFiles.toList()
+                removedMediaFiles.removeAll(names.toSet())
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    val stillQueued = runCatching { mediaOutboxDao.files().toSet() }.getOrNull()
+                    if (stillQueued != null) names.filter { it !in stillQueued }.forEach { mediaOutboxFiles?.remove(it) }
+                }
+            }
         }
     }
+
+    /// Enqueues the attachments of one message, in one transaction.
+    /// Idempotent on `local_id`.
+    suspend fun mediaOutboxInsert(rows: List<MediaOutboxEntity>) = mediaOutboxDao.insertAllIgnore(rows)
+
+    /// Every queued attachment across all conversations, oldest first.
+    suspend fun mediaOutboxPending(): List<MediaOutboxEntity> = mediaOutboxDao.pending()
+
+    suspend fun mediaOutboxRow(localID: String): MediaOutboxEntity? = mediaOutboxDao.row(localID)
+
+    suspend fun mediaOutboxSetBlobRef(localID: String, blobRef: String) = mediaOutboxDao.setBlobRef(localID, blobRef)
+
+    suspend fun mediaOutboxMarkAttempt(localID: String) = mediaOutboxDao.markAttempt(localID)
+
+    suspend fun mediaOutboxMarkFailed(localID: String, error: String?) = mediaOutboxDao.markFailed(localID, error)
+
+    suspend fun mediaOutboxRequeue(localID: String) = mediaOutboxDao.requeue(localID)
+
+    /// Removes a row and its file (the user discarded the send).
+    suspend fun mediaOutboxDelete(localID: String) {
+        val row = mediaOutboxDao.row(localID) ?: return
+        mediaOutboxDao.delete(localID)
+        mediaOutboxFiles?.remove(row.file)
+    }
+
+    /// The names of the files queued rows still need.
+    suspend fun mediaOutboxFileNames(): Set<String> = mediaOutboxDao.files().toSet()
+
+    /// Delivery confirmation: the own file or image event carrying [blobRef]
+    /// has been stored, so the row that sent that upload is done. Only a row
+    /// that has been written to a socket qualifies. With [journaledAtMs] (an
+    /// event that came back through history rather than live), only a row
+    /// created at or before it: an old event can't confirm a newer send.
+    private suspend fun confirmMediaInTransaction(
+        convoID: String,
+        blobRef: String,
+        journaledAtMs: Long? = null,
+    ): String? {
+        val row = mediaOutboxDao.matching(convoID, blobRef)
+            .firstOrNull { journaledAtMs == null || it.createdAt <= journaledAtMs }
+            ?: return null
+        mediaOutboxDao.delete(row.localID)
+        removedMediaFiles.add(row.file)
+        return row.localID
+    }
+
+    /// [confirmMediaInTransaction] in a transaction of its own, for tests.
+    suspend fun mediaOutboxConfirm(convoID: String, blobRef: String): String? =
+        removingConfirmedMediaFiles { db.withTransaction { confirmMediaInTransaction(convoID, blobRef) } }
+
+    /// Live stream of one conversation's queued and failed attachments,
+    /// oldest first. The timeline draws them as pending bubbles.
+    fun mediaOutboxFlow(convoID: String): Flow<List<MediaOutboxEntity>> = mediaOutboxDao.forConversationFlow(convoID)
 
     // MARK: Task & decision tracker
     //
