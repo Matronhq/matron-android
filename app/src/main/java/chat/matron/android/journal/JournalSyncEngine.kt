@@ -38,6 +38,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
@@ -70,6 +73,11 @@ private const val CONVERSATION_CATCH_UP_ATTEMPTS = 4
 
 /// The second read after an opened conversation's fetch takes one page this size.
 private const val SETTLE_PAGE_SIZE = 50
+
+/// How many of a conversation's newest events are read to see whether a
+/// queued prompt answer is already there.
+private const val PROMPT_REPLY_CHECK_PAGE = 100
+private val PROMPT_REPLY_RECHECK = 15.seconds
 
 /// On [SyncScope.FOR_YOU] the chat list re-reads the snapshot at most this often.
 private const val LIST_REFRESH_INTERVAL_MS = 60_000L
@@ -186,6 +194,8 @@ class JournalSyncEngine(
     /// each other, so an event written while the `viewing` op was on its way
     /// could be in neither; the second read picks it up.
     private val conversationSettleDelay: Duration = 1500.milliseconds,
+    /// Answers to prompts, kept until the journal confirms them.
+    val promptReplies: PromptReplyQueue = PromptReplyQueue(),
     /// Per-day counts of sync work, shown in Settings. `null` counts nothing.
     val stats: SyncStatsRecorder? = null,
     /// Whether the app's window is in front. On [SyncScope.FOR_YOU] a
@@ -543,6 +553,79 @@ class JournalSyncEngine(
     /// The loop stopped because the server refused this device's token.
     private var stoppedForAuth = false
 
+    /// The network came back, or the app came to the front: forget the
+    /// backoff and connect now. A live socket is left alone unless
+    /// [networkChanged] (it was opened over a network that is no longer the
+    /// default one, so it is dead or about to be).
+    fun reconnectNow(networkChanged: Boolean) {
+        var shake: Job? = null
+        val conn = synchronized(lock) {
+            attempt = 0
+            if (!networkChanged) return@synchronized null
+            // Counted even with nothing to close: a connection being set up
+            // right now is checked against this before it is used.
+            networkEpoch += 1
+            if (liveConnection != null) {
+                pathChangeReconnect = true
+                liveConnection
+            } else {
+                // Still connecting, over the network that just went away:
+                // give that attempt up instead of waiting out its timeout.
+                shake = handshake?.also { pathChangeReconnect = true }
+                null
+            }
+        }
+        when {
+            conn != null -> conn.close()
+            shake != null -> shake?.cancel()
+            else -> nudge()
+        }
+    }
+
+    /// The connect-and-hello in progress, if any. Guarded by `lock`.
+    private var handshake: Job? = null
+
+    /// Goes up at every network change ([reconnectNow]). A connection is
+    /// only used if it was set up entirely within one value. Guarded by `lock`.
+    private var networkEpoch = 0
+
+    /// The network changed under a handshake ([reconnectNow]); the loop
+    /// connects again at once.
+    private class HandshakeAbandoned : Exception("The network changed while connecting.")
+
+    /// Runs the connect-and-hello so that [reconnectNow] can give it up.
+    /// [startedAt] is [networkEpoch] as the attempt began; [discard] closes
+    /// a result that was produced but will never be handed to the caller.
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private suspend fun <T> abandonableHandshake(startedAt: Int, discard: (T) -> Unit, block: suspend () -> T): T = supervisorScope {
+        val work = async { block() }
+        // The network may have changed between the caller reading the epoch
+        // and this registration, with nothing yet for [reconnectNow] to cancel.
+        val alreadyChanged = synchronized(lock) {
+            handshake = work
+            // Whatever way this attempt now ends (cancelled here, or failed
+            // by itself first), the next one follows at once, not after a
+            // backoff.
+            (networkEpoch != startedAt).also { if (it) pathChangeReconnect = true }
+        }
+        if (alreadyChanged) work.cancel()
+        try {
+            work.await()
+        } catch (e: CancellationException) {
+            // The attempt may have finished just as this wait was called
+            // off: its socket is then nobody's, and must not stay open.
+            if (work.isCompleted && !work.isCancelled) runCatching { discard(work.getCompleted()) }
+            // Cancelled from [reconnectNow], not with the loop itself.
+            if (work.isCancelled && currentCoroutineContext().isActive) {
+                synchronized(lock) { pathChangeReconnect = true }
+                throw HandshakeAbandoned()
+            }
+            throw e
+        } finally {
+            synchronized(lock) { if (handshake === work) handshake = null }
+        }
+    }
+
     fun onNetworkAvailable() {
         val conn = synchronized(lock) {
             if (liveConnection == null) return@synchronized null
@@ -556,7 +639,33 @@ class JournalSyncEngine(
 
     suspend fun sendOp(op: ClientOp) {
         val connection = synchronized(lock) { liveConnection } ?: throw JournalSyncError.Offline
-        connection.send(op)
+        // An answer sent directly (a queued message's Edit, Save or Cancel)
+        // shares the `prompt_reply` refusal namespace with queued answers:
+        // it takes its place in the order, so a refusal of it is not
+        // charged to a queued answer written before or after. The place is
+        // taken BEFORE the write (a refusal can come back at once) and
+        // given up if the write fails.
+        if (op is ClientOp.PromptReply) {
+            // Taking the place and writing are one step ([promptWriteMutex]),
+            // shared with the queued answers' writes: the order of places is
+            // then the order on the wire.
+            promptWriteMutex.withLock {
+                val directID = synchronized(lock) {
+                    val id = "direct:" + java.util.UUID.randomUUID()
+                    directPromptReplies[id] = DirectPromptReply(op.convoID, op.targetSeq, op.choice, op.text)
+                    promptRepliesThisConnection.add(id)
+                    id
+                }
+                try {
+                    connection.send(op)
+                } catch (e: Throwable) {
+                    synchronized(lock) { promptRepliesThisConnection.remove(directID); directPromptReplies.remove(directID) }
+                    throw e
+                }
+            }
+        } else {
+            connection.send(op)
+        }
         // Media shares the `op:"send"` wire namespace with outbox flushes, so
         // it must take its slot in the rejection-attribution FIFO.
         if (op is ClientOp.SendMedia) {
@@ -564,6 +673,176 @@ class JournalSyncEngine(
                 mediaSendsThisConnection[op.localID] = op.blobRef
                 sendOrderThisConnection.add(op.localID)
             }
+        }
+    }
+
+    // MARK: Prompt answers
+
+    /// Answers written to the CURRENT socket, in write order: a refusal
+    /// frame (`op:'error', ref:'prompt_reply'`) names only the op, so it
+    /// belongs to the oldest write not yet confirmed. Guarded by `lock`.
+    private val promptRepliesThisConnection = mutableListOf<String>()
+
+    /// Answers written directly with [sendOp], by their place-holder id in
+    /// [promptRepliesThisConnection]. Guarded by `lock`.
+    private val directPromptReplies = mutableMapOf<String, DirectPromptReply>()
+    private data class DirectPromptReply(val convoID: String, val targetSeq: Long, val choice: String?, val text: String?)
+    private val promptFlushMutex = Mutex()
+
+    /// Held across "take a place in [promptRepliesThisConnection]" and the
+    /// socket write, for queued and directly sent answers alike.
+    private val promptWriteMutex = Mutex()
+
+    /// Answers a prompt, durably: the answer is stored first and stays
+    /// queued until the journal's own `prompt_reply` row for it is seen, so
+    /// one given offline, or written to a connection that had quietly died,
+    /// still arrives. Never throws for being offline.
+    ///
+    /// The journal cannot recognise a repeated answer (a `prompt_reply`
+    /// carries no id it dedupes on), so an answer already written to an
+    /// earlier connection is only sent again after checking, locally and
+    /// then with the journal, that it is not already there
+    /// ([promptReplyAlreadyJournaled]).
+    suspend fun sendPromptReply(convoID: String, targetSeq: Long, choice: String?, text: String?): String {
+        val entry = promptReplies.add(convoID, targetSeq, choice, text, clock())
+        if (synchronized(lock) { liveConnection } != null) scope.launch { flushPromptReplies() }
+        return entry.id
+    }
+
+    /// Whether any prompt answer is still waiting for the journal (the
+    /// background catch-up gives them a moment to leave).
+    fun hasPendingPromptReplies(): Boolean = promptReplies.pending().isNotEmpty()
+
+    /// The user's retry of an answer the journal refused.
+    suspend fun retryPromptReply(id: String) {
+        val entry = promptReplies.entry(id) ?: return
+        promptReplies.remove(id)
+        sendPromptReply(entry.convoID, entry.targetSeq, entry.choice, entry.text)
+    }
+
+    fun discardPromptReply(id: String) {
+        promptReplies.remove(id)
+        synchronized(lock) { promptRepliesThisConnection.remove(id) }
+    }
+
+    /// Writes every waiting answer not yet written to this connection,
+    /// oldest first. One that an earlier connection already carried is
+    /// checked first, and dropped when the journal has it.
+    ///
+    /// [replayDone] false (the socket is up, its replay may still be
+    /// running) holds back an already-written answer when there is no way
+    /// to ask the journal: the replay may be about to bring its row.
+    private suspend fun flushPromptReplies(replayDone: Boolean = true) = promptFlushMutex.withLock {
+        var unknown = false
+        for (entry in promptReplies.pending()) {
+            val connection = synchronized(lock) { liveConnection } ?: return@withLock
+            if (synchronized(lock) { entry.id in promptRepliesThisConnection }) continue
+            if (entry.attempts > 0) {
+                if (!replayDone && pages == null) continue
+                when (promptReplyAlreadyJournaled(entry)) {
+                    true -> { promptReplies.remove(entry.id); continue }
+                    // Could not find out: sending now might answer twice.
+                    null -> { unknown = true; continue }
+                    false -> Unit
+                }
+            }
+            // The check above waits on the journal. The replay may have
+            // brought this answer's row meanwhile and taken it off the queue
+            // (or the user discarded it): then there is nothing to send.
+            if (promptReplies.entry(entry.id)?.isRefused != false) continue
+            // Marked before the write: only a written answer is confirmed
+            // by its journal row.
+            promptReplies.markAttempt(entry.id)
+            try {
+                promptWriteMutex.withLock {
+                    // The place before the write: a refusal can come straight back.
+                    synchronized(lock) { promptRepliesThisConnection.add(entry.id) }
+                    try {
+                        connection.send(ClientOp.PromptReply(entry.convoID, entry.targetSeq, entry.choice, entry.text))
+                    } catch (e: Throwable) {
+                        synchronized(lock) { promptRepliesThisConnection.remove(entry.id) }
+                        throw e
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                MatronDebug.breadcrumb("prompt answer flush stopped — socket write failed: $e")
+                // Still only on this device: the card goes on saying so.
+                promptReplies.markWriteFailed(entry.id)
+                return@withLock
+            }
+        }
+        if (unknown) schedulePromptReplyRecheck()
+    }
+
+    private var promptReplyRecheck: Job? = null
+
+    /// The journal could not be asked about an answer: ask again shortly,
+    /// while the connection lasts.
+    private fun schedulePromptReplyRecheck() {
+        synchronized(lock) {
+            if (promptReplyRecheck?.isActive == true) return
+            promptReplyRecheck = scope.launch {
+                delay(PROMPT_REPLY_RECHECK)
+                synchronized(lock) { promptReplyRecheck = null }
+                flushPromptReplies()
+            }
+        }
+    }
+
+    /// Whether the journal already holds [entry]: in the local mirror, or
+    /// in the conversation's newest page. `null` when the journal could not
+    /// be asked.
+    private suspend fun promptReplyAlreadyJournaled(entry: PendingPromptReply): Boolean? {
+        fun JournalEvent.isThisAnswer() = sender == ownSender && type == JournalEventType.PROMPT_REPLY &&
+            payload.longOrNull("target_seq") == entry.targetSeq &&
+            payload.stringOrNull("choice") == entry.choice && payload.stringOrNull("text") == entry.text
+        val stored = runCatching { store.promptRepliesAfter(entry.convoID, entry.targetSeq) }.getOrDefault(emptyList())
+        if (stored.any { it.isThisAnswer() }) return true
+        val pages = pages ?: return false
+        return try {
+            pages.messages(entry.convoID, null, PROMPT_REPLY_CHECK_PAGE).any { it.isThisAnswer() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            null
+        }
+    }
+
+    /// An own `prompt_reply` row: the queued answer it carries is delivered.
+    private fun confirmPromptReply(event: JournalEvent) {
+        if (event.sender != ownSender || event.type != JournalEventType.PROMPT_REPLY) return
+        val target = event.payload.longOrNull("target_seq") ?: return
+        val choice = event.payload.stringOrNull("choice")
+        val text = event.payload.stringOrNull("text")
+        val id = promptReplies.confirm(event.convoID, target, choice, text)
+        synchronized(lock) {
+            if (id != null) {
+                promptRepliesThisConnection.remove(id)
+            } else {
+                // A directly sent answer's row: its place-holder has done its job.
+                val direct = DirectPromptReply(event.convoID, target, choice, text)
+                val held = promptRepliesThisConnection.firstOrNull { directPromptReplies[it] == direct } ?: return
+                promptRepliesThisConnection.remove(held)
+                directPromptReplies.remove(held)
+            }
+        }
+    }
+
+    /// The journal refused an answer (a read-only chat, say): sending it
+    /// again unchanged cannot work, so it stops and says so.
+    private fun handlePromptReplyRejected(code: String, detail: String?) {
+        while (true) {
+            val id = synchronized(lock) {
+                if (promptRepliesThisConnection.isEmpty()) null else promptRepliesThisConnection.removeAt(0)
+            } ?: return
+            // The refusal is a directly sent answer's: nothing queued to mark.
+            if (synchronized(lock) { directPromptReplies.remove(id) } != null) return
+            if (promptReplies.entry(id) == null) continue // confirmed or discarded
+            MatronDebug.breadcrumb("server rejected prompt answer $id: $code")
+            promptReplies.markRefused(id, detail ?: code)
+            return
         }
     }
 
@@ -1393,6 +1672,10 @@ class JournalSyncEngine(
         // sweeper may run. `runIfDue` is watermark-gated, so the reconnects
         // that also land here cost one `meta` read.
         sweeper?.let { m -> scope.launch { m.runIfDue() } }
+        // The replay is over: an answer it did not bring back can go again.
+        if (new is SyncConnectionState.Running && promptReplies.pending().isNotEmpty()) {
+            scope.launch { flushPromptReplies() }
+        }
     }
 
     private fun failReadyWaiters(error: Throwable) {
@@ -1643,11 +1926,11 @@ class JournalSyncEngine(
                 // takes effect; a failed wipe leaves the marker to retry.
                 if (scopeNow == SyncScope.EVERYTHING && store.forYouSince() != null) {
                     MatronDebug.breadcrumb("sync scope back to everything — rebuilding the local mirror")
-                    resetMirror()
-                    // Connecting on a half-wiped mirror would skip the
-                    // snapshot and leave the gaps for good: back off and try
-                    // the wipe again.
-                    if (store.forYouSince() != null) throw MirrorResetFailed()
+                    // Fetches the new snapshot first and only then replaces
+                    // the old mirror. With no connection this throws with
+                    // nothing wiped: what is on the phone stays readable, and
+                    // the loop backs off and tries again when it can.
+                    rebuildMirror()
                 }
                 coldStartIfNeeded()
                 // Every conversation is complete up to here. Idempotent, and
@@ -1655,11 +1938,14 @@ class JournalSyncEngine(
                 if (scopeNow == SyncScope.FOR_YOU) store.markForYouStart()
                 val cursor = store.cursor()
                 val helloToken = synchronized(lock) { token.also { attemptToken = it } }
-                val (connection, hello) = JournalConnection.establishWithHello(
-                    connector = connector, wsUrl = api.wsUrl, token = helloToken, cursor = cursor,
-                    archiveSince = archive?.helloArchiveSince(),
-                    sync = scopeNow,
-                )
+                val networkAtStart = synchronized(lock) { networkEpoch }
+                val (connection, hello) = abandonableHandshake(networkAtStart, discard = { it.first.close() }) {
+                    JournalConnection.establishWithHello(
+                        connector = connector, wsUrl = api.wsUrl, token = helloToken, cursor = cursor,
+                        archiveSince = archive?.helloArchiveSince(),
+                        sync = scopeNow,
+                    )
+                }
                 val headSeq = hello.headSeq
                 // The scope changed while this hello was out: the socket was
                 // set up for the old one, and setSyncScope had no socket to
@@ -1668,7 +1954,10 @@ class JournalSyncEngine(
                 // setSyncScope takes: a change either lands before (seen
                 // here) or after (it finds this socket and closes it).
                 val scopeMoved = synchronized(lock) {
-                    val moved = _syncScope.value != scopeNow
+                    // Also when the network changed while this socket was
+                    // being set up, however late in the handshake: it was
+                    // opened over a network that is no longer the one in use.
+                    val moved = _syncScope.value != scopeNow || networkEpoch != networkAtStart
                     if (moved) {
                         pathChangeReconnect = true
                     } else {
@@ -1706,6 +1995,10 @@ class JournalSyncEngine(
                     // Skipped: the list's next appearance reads it at once.
                     synchronized(lock) { lastListRefreshAt = null }
                 }
+                // Prompt answers written to the last socket and not confirmed
+                // are looked at again on this one.
+                synchronized(lock) { promptRepliesThisConnection.clear(); directPromptReplies.clear() }
+                scope.launch { flushPromptReplies(replayDone = false) }
                 // Fresh socket: everything unconfirmed is eligible to resend
                 // once (idem-dedup'd server-side), including messages queued
                 // while offline. Launched as a child job so the frame loop
@@ -1913,6 +2206,7 @@ class JournalSyncEngine(
     ): Long {
         if (buffer.isEmpty()) return appliedSinceAck
         for (event in buffer) {
+            confirmPromptReply(event)
             if (event.sender == ownSender &&
                 (event.type == JournalEventType.FILE || event.type == JournalEventType.IMAGE)
             ) {
@@ -1949,6 +2243,7 @@ class JournalSyncEngine(
         when (frame) {
             is ServerFrame.Journal -> {
                 val event = frame.event
+                confirmPromptReply(event)
                 // An own media frame confirms that send's delivery: retire its
                 // rejection-FIFO slot. In-order delivery means any error frame
                 // still to come belongs to a newer write.
@@ -2022,6 +2317,7 @@ class JournalSyncEngine(
                 when {
                     requestID != null -> failRPC(requestID, frame.code, frame.detail)
                     frame.ref == "send" -> handleSendRejected(frame.code, frame.detail)
+                    frame.ref == "prompt_reply" -> handlePromptReplyRejected(frame.code, frame.detail)
                 }
             }
             is ServerFrame.SnapshotRequired -> {
@@ -2030,8 +2326,11 @@ class JournalSyncEngine(
                 // the wipe), bump the epoch to fence it, drop the status replay
                 // cache, then wipe the mirror. Force the reconnect
                 // deterministically by exiting the frame loop.
-                MatronDebug.breadcrumb("snapshot_required: replay gap too large — wiping local mirror")
-                resetMirror()
+                MatronDebug.breadcrumb("snapshot_required: replay gap too large — rebuilding local mirror")
+                // The new snapshot is fetched before anything is removed. If
+                // it cannot be, this throws and the old mirror stays; the
+                // next connect is told `snapshot_required` again.
+                rebuildMirror()
                 throw SnapshotRequiredExit()
             }
             is ServerFrame.DeviceMeta -> {
@@ -2066,31 +2365,43 @@ class JournalSyncEngine(
         return appliedSinceAck
     }
 
-    /// Wipes the mirror for a fresh bootstrap (`snapshot_required`, or the
-    /// switch back to [SyncScope.EVERYTHING]). Cancels any in-flight
-    /// refreshSummaries() first (its response is stale relative to the
-    /// wipe), bumps the epoch to fence it and drops the status replay cache.
-    /// The next connect's [coldStartIfNeeded] refills the store.
-    private suspend fun resetMirror() {
+    /// Replaces the mirror with a fresh snapshot (`snapshot_required`, or the
+    /// switch back to [SyncScope.EVERYTHING]). The snapshot is fetched FIRST:
+    /// if that fails (no connection) this throws with the mirror untouched,
+    /// so the conversations already on the phone stay readable. Only with
+    /// the snapshot in hand is the old mirror swapped for it, in one
+    /// transaction. Cancels any in-flight refreshSummaries() (its response
+    /// is stale relative to the swap), bumps the epoch to fence it and drops
+    /// the status replay cache.
+    private suspend fun rebuildMirror() {
+        val settings = synchronized(lock) { settingsEpoch }
+        // Fenced before the fetch as well as after it: a summaries refresh
+        // already in flight must not pass its epoch check while the snapshot
+        // is on its way and then write old rows over the new mirror.
+        synchronized(lock) {
+            refreshJob?.cancel()
+            storeEpoch += 1
+        }
+        val snapshot = api.snapshot()
         synchronized(lock) {
             refreshJob?.cancel()
             storeEpoch += 1
             lastSessionStatus.clear()
             // The rows those verdicts waited on are about to go; a re-fetched
-            // convo arrives via the cold snapshot, not as a live birth.
+            // convo arrives via the snapshot, not as a live birth.
             pendingAutoOpen.clear()
             caughtUpViewed.clear()
             settlingViewed.clear()
         }
-        runCatching { store.wipe() }
-            .onFailure { MatronDebug.breadcrumb("mirror reset: store.wipe failed: $it") }
+        store.replaceWithSnapshot(snapshot.conversations, snapshot.seq, snapshot.agents)
+        publishSnapshotSettings(snapshot, settings)
+        // As after a cold start: events between the old cursor and the
+        // snapshot head were never indexed live.
+        search?.let { runCatching { it.resetBackfill() } }
     }
 
     /// The scope changed while a hello was out; the loop connects again.
     private class ScopeChangedDuringHandshake : Exception("The sync scope changed while connecting.")
-
-    /// The switch back to [SyncScope.EVERYTHING] could not wipe the mirror.
-    private class MirrorResetFailed : Exception("The local copy could not be reset.")
 
     private suspend fun coldStartIfNeeded() {
         val emptyConvos = runCatching { store.conversations().isEmpty() }.getOrDefault(true)

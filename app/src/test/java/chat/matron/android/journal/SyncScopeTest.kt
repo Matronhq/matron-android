@@ -813,6 +813,35 @@ class SyncScopeTest {
     }
 
     @Test
+    fun switchingBackToEverythingWithNoConnectionKeepsWhatIsOnThePhone() = runBlocking {
+        val store = seededStore()
+        store.insertHistory(listOf(event(1)))
+        store.markForYouStart()
+        val snapshot = FakeSnapshotSource().apply {
+            response = SnapshotResponse(listOf(ConvoSummaryDTO("c1", "Fresh", "waiting", 30, "", 0)), 30)
+            failure = java.io.IOException("no connection")
+        }
+        val socket = FakeWebSocketConnection().apply { serve(helloOK(30, sync = "everything")) }
+        val engine = makeEngine(store, listOf(socket), scope = SyncScope.EVERYTHING, snapshot = snapshot)
+        engine.beginSync()
+        waitUntil { snapshot.requests >= 2 }
+        assertEquals("the saved messages are still there", listOf(1L), store.events("c1").map { it.seq })
+        assertEquals(1, store.conversations().size)
+        assertEquals("the switch is still owed", 0L, store.forYouSince())
+        assertTrue("nothing connects on the old copy", socket.sent.isEmpty())
+
+        // Back online: the snapshot arrives and only now replaces the copy.
+        snapshot.failure = null
+        waitUntil { store.cursor() == 30L }
+        assertNull(store.forYouSince())
+        assertTrue(store.events("c1").isEmpty())
+        assertEquals("Fresh", store.conversations().single().title)
+        waitUntil { socket.sent.isNotEmpty() }
+        assertEquals(30L, sentOps(socket, "hello").single().longOrNull("cursor"))
+        engine.endSync()
+    }
+
+    @Test
     fun aSwitchBackMadeWhileOfflineStillRebuildsAtTheNextConnect() = runBlocking {
         val store = seededStore()
         store.insertHistory(listOf(event(1)))

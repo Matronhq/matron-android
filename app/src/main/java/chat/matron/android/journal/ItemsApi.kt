@@ -183,6 +183,14 @@ interface ItemsProviding {
         approval: SignedApproval,
         idempotencyKey: String,
     ): ItemTapResult = throw JournalApiError.ApprovalRequired
+    /// An unsigned tap on one of the item's own buttons, sent at once: the
+    /// answer to a consent request. Unlike [commentItem] the answer may
+    /// carry no comment (the journal applies a consent answer to the
+    /// request and records none).
+    suspend fun tapItemNow(id: String, action: String, idempotencyKey: String): ItemTapResult {
+        val result = commentItem(id, action, emptyList(), idempotencyKey, action = action)
+        return ItemTapResult(result.item, result.comment, result.link, result.askId)
+    }
     suspend fun closeItem(id: String, resolution: ItemResolution, comment: String?): TrackerItem
     suspend fun reopenItem(id: String, comment: String?): TrackerItem
     suspend fun rankItem(id: String, change: ItemRankChange): TrackerItem

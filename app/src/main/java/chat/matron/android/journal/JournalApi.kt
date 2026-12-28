@@ -1308,6 +1308,19 @@ class JournalApi(
         )
     }
 
+    override suspend fun tapItemNow(id: String, action: String, idempotencyKey: String): ItemTapResult {
+        val obj = request(
+            path = "/items/${pathSegment(id)}/comments", method = "POST",
+            jsonBody = commentRequestJson(action, emptyList(), action, null, null, null),
+            accept = setOf(200, 201), headers = idempotencyHeaders(idempotencyKey),
+        )
+        return ItemTapResult(
+            decodeItem(obj), obj.objectOrNull("comment")?.let(TrackerComment::fromJson),
+            link = InviteLinks.shareableOf(obj),
+            askId = obj.objectOrNull("ask")?.stringOrNull("id")?.takeIf { it.isNotEmpty() },
+        )
+    }
+
     override suspend fun tapItem(
         id: String,
         action: String,

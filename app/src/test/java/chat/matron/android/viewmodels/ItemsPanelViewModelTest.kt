@@ -123,6 +123,15 @@ internal open class FakeItemsSync : ItemsSyncing {
         replacing += replaces
         return commentSucceeds
     }
+    /// (item id, label) of every tap sent at once, never queued.
+    val sentNow = mutableListOf<Pair<String, String>>()
+    /// What the next [sendTapNow] fails with (no connection, a refusal).
+    var sendNowError: Throwable? = null
+    override suspend fun sendTapNow(itemID: String, localID: String, label: String) {
+        sendNowError?.let { throw it }
+        sentNow += itemID to label
+        localIDs += localID
+    }
     override suspend fun enqueueCreate(localID: String, new: NewItem): Boolean { created += new; return createSucceeds }
     /// Local ids of every Retry / Discard on a queued reply, in order.
     val retried = mutableListOf<String>()
@@ -531,7 +540,7 @@ class ItemsPanelViewModelTest {
             .copy(labels = listOf(TrackerItem.CONSENT_LABEL), actions = actions)
 
     @Test
-    fun answerConsentQueuesTheItemTapAndHidesTheRowUntilTheCloseLands() = runBlocking {
+    fun answerConsentSendsTheItemTapAtOnceAndHidesTheRowUntilTheCloseLands() = runBlocking {
         val store = FakeItemsStore(); val sync = FakeItemsSync()
         val vm = ItemsPanelViewModel(null, store, FakeItemsApi(), sync, this)
         vm.start()
@@ -546,11 +555,33 @@ class ItemsPanelViewModelTest {
         assertTrue(sync.taps.isEmpty())
 
         assertTrue(vm.answerConsent(ask, "Approve"))
-        assertEquals("an item-level tap: the label, no reply_to", listOf(Triple("c", "Approve", null as String?)), sync.taps)
-        assertEquals("the body is the label", "Approve", sync.comments.single().second)
+        assertEquals("sent at once", listOf("c" to "Approve"), sync.sentNow)
+        assertTrue("never through the outbox", sync.taps.isEmpty() && sync.comments.isEmpty())
         assertEquals("the row leaves at once", listOf("q"), vm.awaitingYou.value.map { it.id })
-        assertFalse("a second tap is not queued", vm.answerConsent(ask, "Decline"))
-        assertEquals(1, sync.taps.size)
+        assertFalse("a second tap is not sent", vm.answerConsent(ask, "Decline"))
+        assertEquals(1, sync.sentNow.size)
+        vm.stop()
+    }
+
+    @Test
+    fun aConsentAnswerWithNoConnectionIsNotQueuedAndSaysSo() = runBlocking {
+        val store = FakeItemsStore(); val sync = FakeItemsSync()
+        val vm = ItemsPanelViewModel(null, store, FakeItemsApi(), sync, this)
+        vm.start()
+        waitUntil { store.awaitingSubscriptions == 1 }
+        val ask = consentAsk("c", 7)
+        store.awaiting.emit(listOf(ask))
+        waitUntil { vm.awaitingYouCount.value == 1 }
+
+        sync.sendNowError = JournalApiError.Transport("no connection")
+        assertFalse(vm.answerConsent(ask, "Approve"))
+        assertTrue("nothing is left to go out later", sync.taps.isEmpty() && sync.comments.isEmpty() && sync.sentNow.isEmpty())
+        assertEquals("You're offline. This request can't be answered until you're back online.", vm.error.value)
+        assertEquals("the row is back to answer when online", listOf("c"), vm.awaitingYou.value.map { it.id })
+
+        sync.sendNowError = null
+        assertTrue("and can be answered once connected", vm.answerConsent(ask, "Approve"))
+        assertEquals(listOf("c" to "Approve"), sync.sentNow)
         vm.stop()
     }
 
