@@ -693,7 +693,11 @@ class JournalSyncEngine(
     suspend fun markRead(convoID: String, upToSeq: Long) {
         try {
             sendOp(ClientOp.ReadMarker(convoID, upToSeq))
-        } catch (offline: JournalSyncError.Offline) {
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Throwable) {
+            // No connection, or one that died under the write: either way
+            // the journal has not heard, so the marker is owed.
             store.oweReadMarker(convoID, upToSeq)
         }
     }

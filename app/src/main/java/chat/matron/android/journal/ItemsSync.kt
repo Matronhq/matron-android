@@ -686,6 +686,11 @@ class ItemsSync(
     suspend fun hasPendingOutbox(): Boolean =
         !stopped && runCatching { store.itemOutboxPending().isNotEmpty() }.getOrDefault(false)
 
+    /// Whether a drain pass is sending right now. [drainOutbox] returns at
+    /// once when one is already running, so a caller that must wait for the
+    /// outbox to be sent (a background wake) watches this.
+    fun isDraining(): Boolean = synchronized(lock) { draining }
+
     /// The drain itself is kicked in the background, NOT awaited: the write
     /// is already durable once the outbox row lands, and the drain's own
     /// retry/backoff loop owns delivery from here.

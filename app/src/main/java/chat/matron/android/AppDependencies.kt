@@ -877,7 +877,12 @@ class AppDependencies(
     suspend fun drainItemOutbox(session: UserSession, budgetMs: Long = 20_000): Boolean {
         val items = core(session).itemsSync
         if (!items.hasPendingOutbox()) return false
-        withTimeoutOrNull(budgetMs) { items.drainOutbox() }
+        withTimeoutOrNull(budgetMs) {
+            items.drainOutbox()
+            // A pass already running (started as the connection came up)
+            // makes the call above return at once: wait for that pass too.
+            while (items.isDraining()) delay(250)
+        }
         return items.hasPendingOutbox()
     }
 

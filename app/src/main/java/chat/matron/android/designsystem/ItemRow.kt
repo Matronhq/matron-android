@@ -189,32 +189,36 @@ fun PendingItemRow(
     onRetry: () -> Unit = {},
     onDiscard: () -> Unit = {},
 ) {
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .semantics(mergeDescendants = true) { contentDescription = pendingItemRowLabel(title, isFailed, refusedReason) },
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        verticalAlignment = Alignment.Top,
-    ) {
-        Icon(
-            ItemGlyph.icon(kind), contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 2.dp).size(20.dp),
-        )
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(
-                title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis,
+    Column(modifier = modifier.fillMaxWidth()) {
+        // The item's own line reads as one thing; Retry and Discard sit
+        // outside it so a screen reader reaches each as its own button.
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .semantics(mergeDescendants = true) { contentDescription = pendingItemRowLabel(title, isFailed, refusedReason) },
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
+            Icon(
+                ItemGlyph.icon(kind), contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 2.dp).size(20.dp),
             )
-            Text(
-                pendingItemRowCaption(isFailed, refusedReason),
-                style = MaterialTheme.typography.labelSmall,
-                color = if (refusedReason != null) MatronRed else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            if (refusedReason != null) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    androidx.compose.material3.TextButton(onClick = onRetry) { Text("Retry") }
-                    androidx.compose.material3.TextButton(onClick = onDiscard) { Text("Discard") }
-                }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    pendingItemRowCaption(isFailed, refusedReason),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (refusedReason != null) MatronRed else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        if (refusedReason != null) {
+            Row(Modifier.padding(start = 30.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                androidx.compose.material3.TextButton(onClick = onRetry) { Text("Retry") }
+                androidx.compose.material3.TextButton(onClick = onDiscard) { Text("Discard") }
             }
         }
     }

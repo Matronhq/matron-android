@@ -319,6 +319,9 @@ class JournalTimelineServiceTest {
         store.oweReadMarker("c1", 1)
         assertEquals("an older read never replaces a later one", mapOf("c1" to 2L), store.owedReadMarkers())
 
+        // Nothing was sent on the way.
+        assertEquals(0, connector.connectCount)
+
         // Connected (as after a relaunch: a new engine on the same store).
         val socket = FakeWebSocketConnection().also { it.serve(helloOK(2)) }
         val engine = makeEngine(store, FakeConnector(listOf(socket)), api)
@@ -328,6 +331,11 @@ class JournalTimelineServiceTest {
         assertEquals(2L, sent.longOrNull("up_to_seq"))
         assertEquals("c1", sent.stringOrNull("convo_id"))
         waitUntil { store.owedReadMarkers().isEmpty() }
+
+        // A marker written to a connection that has just died is owed too.
+        socket.close()
+        JournalTimelineService("c1", store, engine, api, makeSession()).markAsRead()
+        assertEquals(mapOf("c1" to 2L), store.owedReadMarkers())
         engine.endSync()
     }
 
