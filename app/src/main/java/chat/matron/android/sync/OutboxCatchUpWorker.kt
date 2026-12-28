@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
@@ -87,8 +89,26 @@ class OutboxCatchUpWorker(
                 .enqueueUniquePeriodicWork(UNIQUE_NAME, ExistingPeriodicWorkPolicy.KEEP, request)
         }
 
+        /**
+         * One extra run as soon as there is a network, for a message queued
+         * with no connection: the periodic run may be most of fifteen
+         * minutes away. Kept if one is already waiting.
+         */
+        fun flushWhenOnline(context: Context) {
+            val request = OneTimeWorkRequestBuilder<OutboxCatchUpWorker>()
+                .setConstraints(
+                    Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+                )
+                .build()
+            WorkManager.getInstance(context)
+                .enqueueUniqueWork(FLUSH_NAME, ExistingWorkPolicy.KEEP, request)
+        }
+
+        private const val FLUSH_NAME = "chat.matron.outbox-flush"
+
         /** Sign-out hygiene: a signed-out app has nothing to catch up. */
         fun cancel(context: Context) {
+            WorkManager.getInstance(context).cancelUniqueWork(FLUSH_NAME)
             WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_NAME)
         }
     }

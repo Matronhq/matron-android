@@ -436,6 +436,55 @@ interface OutboxDao {
 }
 
 @Dao
+interface MediaOutboxDao {
+    /// Idempotent on `local_id`, like the text outbox.
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertAllIgnore(rows: List<MediaOutboxEntity>)
+
+    /// Every queued attachment across all conversations, oldest first: the
+    /// send order. Failed rows are left out; they move again only when the
+    /// user retries them.
+    @Query("SELECT * FROM media_outbox WHERE state = 'queued' ORDER BY created_at ASC, position ASC, local_id ASC")
+    suspend fun pending(): List<MediaOutboxEntity>
+
+    @Query("SELECT * FROM media_outbox WHERE convo_id = :convoID ORDER BY created_at ASC, position ASC, local_id ASC")
+    fun forConversationFlow(convoID: String): Flow<List<MediaOutboxEntity>>
+
+    /// Delivery-confirmation candidates: attempted rows in [convoID] whose
+    /// upload is [blobRef], oldest first.
+    @Query(
+        "SELECT * FROM media_outbox WHERE convo_id = :convoID AND blob_ref = :blobRef AND attempts > 0 " +
+            "ORDER BY created_at ASC, position ASC, local_id ASC"
+    )
+    suspend fun matching(convoID: String, blobRef: String): List<MediaOutboxEntity>
+
+    @Query("SELECT * FROM media_outbox WHERE local_id = :localID")
+    suspend fun row(localID: String): MediaOutboxEntity?
+
+    @Query("SELECT file FROM media_outbox")
+    suspend fun files(): List<String>
+
+    @Query("UPDATE media_outbox SET blob_ref = :blobRef WHERE local_id = :localID")
+    suspend fun setBlobRef(localID: String, blobRef: String)
+
+    @Query("UPDATE media_outbox SET attempts = attempts + 1 WHERE local_id = :localID")
+    suspend fun markAttempt(localID: String)
+
+    @Query("UPDATE media_outbox SET state = 'failed', last_error = :error WHERE local_id = :localID")
+    suspend fun markFailed(localID: String, error: String?)
+
+    /// Back to queued, for the user's retry. An upload it already has is kept.
+    @Query("UPDATE media_outbox SET state = 'queued', last_error = NULL WHERE local_id = :localID")
+    suspend fun requeue(localID: String)
+
+    @Query("DELETE FROM media_outbox WHERE local_id = :localID")
+    suspend fun delete(localID: String)
+
+    @Query("DELETE FROM media_outbox")
+    suspend fun deleteAll()
+}
+
+@Dao
 interface MetaDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(meta: MetaEntity)
