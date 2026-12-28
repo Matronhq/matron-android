@@ -428,6 +428,30 @@ class ItemDetailViewModelTest {
         vm.stop()
     }
 
+    @Test
+    fun aConsentRequestsButtonIsSentAtOnceAndNeverQueued() = runBlocking {
+        val sync = Sync(); val store = FakeItemsStore()
+        val vm = ItemDetailViewModel("it_1", store, Api(), sync, this, staging)
+        val ask = TrackerItem(
+            id = "it_1", num = 1, kind = ItemKind.QUESTION, awaiting = ItemAwaiting.USER, title = "Start a session?",
+            originConvoID = "c1", actions = listOf("Approve", "Decline"), labels = listOf(TrackerItem.CONSENT_LABEL),
+        )
+        vm.start()
+        store.item.emit(ask)
+        waitUntil { vm.item.value != null }
+
+        sync.sendNowError = JournalApiError.Transport("no connection")
+        vm.tapItemAction("Approve")
+        assertTrue("offline: nothing is queued", sync.taps.isEmpty() && sync.sentNow.isEmpty())
+        assertEquals("You're offline. This request can't be answered until you're back online.", vm.error.value)
+
+        sync.sendNowError = null
+        vm.tapItemAction("Approve")
+        assertEquals(listOf("it_1" to "Approve"), sync.sentNow)
+        assertTrue(sync.taps.isEmpty())
+        vm.stop()
+    }
+
     private fun outboxItemTap(localID: String, label: String) = ItemOutboxEntity(
         localID, "it_1", ItemOutboxEntity.OP_COMMENT, """{"body":"$label","action":"$label"}""", 1, 0, null,
     )

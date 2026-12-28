@@ -405,6 +405,12 @@ data class TrackerItem(
     val isConsentAsk: Boolean
         get() = links.any { it.isConsentLink }
 
+    /// A consent request in any form the journal files one: marked as one,
+    /// carrying a consent link, or labelled. Its own buttons are answered at
+    /// once or not at all, never queued for later.
+    val isConsentRequest: Boolean
+        get() = consentKind != null || isConsentAsk || CONSENT_LABEL in labels
+
     /// The spawn request this item mirrors, from its
     /// `matron://consent/spawn/<request_id>` link: the key
     /// `POST /agent-spawn/answer` takes and the `spawn_outcome` names. Null on

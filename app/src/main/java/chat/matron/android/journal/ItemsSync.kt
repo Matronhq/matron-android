@@ -3,6 +3,7 @@ package chat.matron.android.journal
 import chat.matron.android.events.ItemMarkerEvent
 import chat.matron.android.journal.db.ItemOutboxEntity
 import chat.matron.android.models.ItemKind
+import chat.matron.android.models.ItemState
 import chat.matron.android.models.ItemsScope
 import chat.matron.android.models.MatronDebug
 import chat.matron.android.models.SyncConnectionState
@@ -112,6 +113,14 @@ interface ItemsSyncing {
         /// as `selected` (never with [action]), with [replyTo] as for a tap.
         selected: List<String>? = null,
     ): Boolean
+
+    /// Sends one tap on an item's own button now, never through the outbox:
+    /// the answer to a consent request, which must not wait on disk for a
+    /// connection and be sent later. Throws what the journal call throws
+    /// (a transport error with no connection); nothing is kept for a retry.
+    suspend fun sendTapNow(itemID: String, localID: String, label: String) {
+        throw UnsupportedOperationException("This answer can't be sent from here.")
+    }
 
     /// Returns whether the outbox insert itself succeeded — `false` when the
     /// sync is stopped or the local write throws. `true` means only that the
@@ -605,6 +614,13 @@ class ItemsSync(
         /// A queued multi-select answer: every label ticked (with [replyTo]
         /// when it answers a comment). Null on everything else.
         val selected: List<String>? = null,
+        /// For a queued tap or multi-select answer: [questionDigest] of the
+        /// question as it read when the user answered. Checked against the
+        /// journal's copy before a tap that had to wait is sent. Null on a
+        /// typed reply, and when the question was not on this device.
+        val question: String? = null,
+        /// Whether the item was waiting on the user when they answered.
+        val wasAwaitingUser: Boolean = false,
     )
 
     /// Only the fields the apps-side create flow currently needs.
@@ -636,10 +652,25 @@ class ItemsSync(
         // set means the outbox is either already cleared or about to be.
         if (stopped) return false
         val createdAt = System.currentTimeMillis()
+        // What the user was answering, for a tap or a multi-select answer.
+        var question: String? = null
+        var wasAwaitingUser = false
+        if (action != null || selected != null) {
+            val item = runCatching { store.item(itemID) }.getOrNull()
+            // The answer to a consent request is never queued: it is sent at
+            // once or not at all ([sendTapNow]).
+            if (item != null && item.isConsentRequest && replyTo == null) return false
+            val asking = replyTo?.let { id -> runCatching { store.comments(itemID) }.getOrNull()?.firstOrNull { it.id == id } }
+            if (item != null && (replyTo == null || asking != null)) {
+                question = if (asking != null) questionDigest(asking.body, asking.actions) else questionDigest(item.title + "\n" + item.body, item.actions)
+                wasAwaitingUser = item.needsUser
+            }
+        }
         val rows = commentParts(body, attachments, action, replyTo, replaces, selected).mapIndexed { index, part ->
+            val stamped = if (index == 0 && question != null) part.copy(question = question, wasAwaitingUser = wasAwaitingUser) else part
             ItemOutboxEntity(
                 localID = partLocalID(localID, index), itemID = itemID, op = ItemOutboxEntity.OP_COMMENT,
-                payloadJson = MatronJson.encodeToString(CommentPayload.serializer(), part),
+                payloadJson = MatronJson.encodeToString(CommentPayload.serializer(), stamped),
                 createdAt = createdAt, attempts = 0, lastError = null,
             )
         }
@@ -647,6 +678,13 @@ class ItemsSync(
             .onFailure { MatronDebug.breadcrumb("ItemsSync: enqueueComment insert failed for $localID: $it") }.isSuccess
         drainOutbox()
         return inserted
+    }
+
+    override suspend fun sendTapNow(itemID: String, localID: String, label: String) {
+        if (stopped) throw CancellationException("The tracker sync has stopped.")
+        val result = api.commentItem(itemID, label, emptyList(), idempotencyKey = localID, action = label, replyTo = null)
+        applyTapResult(result.item, result.comment, result.link, result.askId)
+        refreshItem(itemID)
     }
 
     override suspend fun retryComment(localID: String) {
@@ -665,6 +703,9 @@ class ItemsSync(
             }
             store.itemOutboxReplace(localID, parts)
         } else {
+            // A retried tap is checked against the question again, however
+            // recently it was made.
+            if (row.isRejected) recheckOnRetry.add(localID)
             store.itemOutboxClearRejection(localID)
         }
         drainOutbox()
@@ -851,6 +892,25 @@ class ItemsSync(
                         val itemID = row.itemID
                         val payload = runCatching { MatronJson.decodeFromString(CommentPayload.serializer(), row.payloadJson) }.getOrNull()
                         if (itemID == null || payload == null) { store.itemOutboxDelete(row.localID); continue }
+                        // A tap that had to wait is checked against the
+                        // question as it reads now. If the journal cannot be
+                        // asked, this throws and the tap goes on waiting.
+                        if (payload.question != null && hadToWait(row)) {
+                            val detail = api.item(itemID)
+                            if (stopped) return DrainOutcome.Clean
+                            val stale = staleTapReason(payload, detail)
+                            if (stale != null) {
+                                if (payload.action == TrackerItem.SEEN_ACTION && payload.replyTo == null) {
+                                    // Already read elsewhere: nothing to tell.
+                                    store.itemOutboxDelete(row.localID)
+                                } else {
+                                    MatronDebug.breadcrumb("ItemsSync: queued tap ${row.localID} not sent — $stale")
+                                    store.itemOutboxMarkRejected(row.localID, stale)
+                                }
+                                refreshItem(itemID)
+                                continue
+                            }
+                        }
                         val result = api.commentItem(
                             itemID, payload.body, payload.attachments, idempotencyKey = row.localID,
                             action = payload.action, replyTo = payload.replyTo, replaces = payload.replaces,
@@ -919,7 +979,51 @@ class ItemsSync(
         return DrainOutcome.Clean
     }
 
+    /// Whether [row] was held back before this send: an earlier try failed,
+    /// or it has sat in the outbox longer than a tap made online would.
+    private fun hadToWait(row: ItemOutboxEntity): Boolean =
+        recheckOnRetry.remove(row.localID) || row.attempts > 0 || System.currentTimeMillis() - row.createdAt > FRESH_TAP_MS
+
+    /// Refused rows the user asked to send again ([retryComment]).
+    private val recheckOnRetry: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
     internal companion object {
+        /// A tap sent within this long of being made, on its first try,
+        /// went out while the user was looking at the question.
+        const val FRESH_TAP_MS = 10_000L
+
+        /// Shown when the answer to a consent request cannot be sent now.
+        const val CONSENT_NEEDS_CONNECTION = "You're offline. This request can't be answered until you're back online."
+
+        /// The words for a consent answer that did not go ([sendTapNow]).
+        fun consentTapFailure(error: Throwable): String =
+            if (error is JournalApiError.Transport) CONSENT_NEEDS_CONNECTION else rejectionReason(error)
+
+        const val TAP_CLOSED = "Not sent: this was closed before your answer could go."
+        const val TAP_ANSWERED = "Not sent: this was already answered."
+        const val TAP_CHANGED = "Not sent: the question changed after you answered. Read it again."
+
+        /// What a tap answers, as one value: the question's words and its
+        /// button labels. Two questions with the same digest read the same.
+        fun questionDigest(text: String, labels: List<String>): String {
+            val joined = (listOf(text) + labels).joinToString("\u001f")
+            return java.security.MessageDigest.getInstance("SHA-256").digest(joined.toByteArray())
+                .joinToString("") { "%02x".format(it) }
+        }
+
+        /// Why a queued tap must not be sent against the journal's current
+        /// copy [now], in the words shown on the item; null when the
+        /// question is still the one the user answered.
+        fun staleTapReason(payload: CommentPayload, now: ItemDetail): String? {
+            val item = now.item
+            if (item.state != ItemState.OPEN) return TAP_CLOSED
+            val asking = payload.replyTo?.let { id -> now.comments.firstOrNull { it.id == id } ?: return TAP_CHANGED }
+            val digest = if (asking != null) questionDigest(asking.body, asking.actions) else questionDigest(item.title + "\n" + item.body, item.actions)
+            if (digest != payload.question) return TAP_CHANGED
+            if (payload.wasAwaitingUser && !item.needsUser) return TAP_ANSWERED
+            return null
+        }
+
         /// Pagination safety valve: a runaway or looping server pagination
         /// must not spin this forever.
         private const val MAX_PAGES = 50

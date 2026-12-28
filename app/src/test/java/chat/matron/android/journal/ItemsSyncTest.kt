@@ -568,6 +568,139 @@ class ItemsSyncTest {
         rig.sync.stop()
     }
 
+    private fun question(body: String = "Deploy the new build?", actions: List<String> = listOf("Go", "Stop")) = TrackerItem(
+        id = "it_1", num = 1, kind = ItemKind.QUESTION, awaiting = ItemAwaiting.USER, title = "Deploy", body = body,
+        originConvoID = "c1", actions = actions,
+    )
+
+    /// Queues an item-level tap on [asked] while offline (the first try
+    /// fails), then lets the journal answer with [now] and reconnects.
+    private suspend fun tapOfflineThenReconnect(api: FakeItems, rig: Rig, asked: TrackerItem, now: TrackerItem, label: String = "Go") {
+        api.failComments = true
+        rig.store.upsertItems(listOf(asked))
+        rig.sync.start()
+        assertTrue(rig.sync.enqueueComment("it_1", "L1", label, emptyList(), action = label))
+        waitUntil { rig.store.itemOutboxRows("it_1").firstOrNull()?.attempts == 1 }
+        api.detail("it_1", now, emptyList())
+        api.failComments = false
+        rig.states.value = SyncConnectionState.Running
+    }
+
+    @Test
+    fun aTapThatWaitedIsSentWhenTheQuestionStillReadsTheSame() = runBlocking {
+        val api = FakeItems(); val rig = make(api)
+        tapOfflineThenReconnect(api, rig, question(), question())
+        waitUntil { rig.store.itemOutboxRows("it_1").isEmpty() }
+        assertEquals("the failed try, then the one that landed", 2, api.commentTaps.size)
+        rig.sync.stop()
+    }
+
+    @Test
+    fun aTapThatWaitedIsNotSentWhenTheQuestionChanged() = runBlocking {
+        val api = FakeItems(); val rig = make(api)
+        tapOfflineThenReconnect(api, rig, question(), question(body = "Delete the old build?"))
+        waitUntil { rig.store.itemOutboxRows("it_1").firstOrNull()?.isRejected == true }
+        assertEquals(ItemsSync.TAP_CHANGED, rig.store.itemOutboxRows("it_1").single().rejectedReason)
+        assertEquals("only the try made offline reached the journal call", 1, api.commentTaps.size)
+        // Retry checks again: the old answer still does not go.
+        rig.sync.retryComment("L1")
+        assertEquals(ItemsSync.TAP_CHANGED, rig.store.itemOutboxRows("it_1").single().rejectedReason)
+        assertEquals(1, api.commentTaps.size)
+        rig.sync.stop()
+    }
+
+    @Test
+    fun aTapThatWaitedIsNotSentWhenTheButtonsChanged() = runBlocking {
+        val api = FakeItems(); val rig = make(api)
+        tapOfflineThenReconnect(api, rig, question(), question(actions = listOf("Go", "Go and notify", "Stop")))
+        waitUntil { rig.store.itemOutboxRows("it_1").firstOrNull()?.isRejected == true }
+        assertEquals(ItemsSync.TAP_CHANGED, rig.store.itemOutboxRows("it_1").single().rejectedReason)
+        assertEquals(1, api.commentTaps.size)
+        rig.sync.stop()
+    }
+
+    @Test
+    fun aTapThatWaitedIsNotSentWhenTheItemWasClosedOrAnswered() = runBlocking {
+        val api = FakeItems(); val rig = make(api)
+        tapOfflineThenReconnect(api, rig, question(), question().copy(state = ItemState.CLOSED, awaiting = null))
+        waitUntil { rig.store.itemOutboxRows("it_1").firstOrNull()?.isRejected == true }
+        assertEquals(ItemsSync.TAP_CLOSED, rig.store.itemOutboxRows("it_1").single().rejectedReason)
+        assertEquals(1, api.commentTaps.size)
+        rig.sync.stop()
+
+        val api2 = FakeItems(); val rig2 = make(api2)
+        tapOfflineThenReconnect(api2, rig2, question(), question().copy(awaiting = ItemAwaiting.AGENT))
+        waitUntil { rig2.store.itemOutboxRows("it_1").firstOrNull()?.isRejected == true }
+        assertEquals(ItemsSync.TAP_ANSWERED, rig2.store.itemOutboxRows("it_1").single().rejectedReason)
+        assertEquals(1, api2.commentTaps.size)
+        rig2.sync.stop()
+    }
+
+    @Test
+    fun aSeenTapThatWaitedOnANoticeClosedElsewhereIsDroppedQuietly() = runBlocking {
+        val api = FakeItems(); val rig = make(api)
+        val notice = question(actions = listOf(TrackerItem.SEEN_ACTION)).copy(kind = ItemKind.NOTICE)
+        tapOfflineThenReconnect(api, rig, notice, notice.copy(state = ItemState.CLOSED, awaiting = null), label = TrackerItem.SEEN_ACTION)
+        waitUntil { rig.store.itemOutboxRows("it_1").isEmpty() }
+        assertEquals(1, api.commentTaps.size)
+        rig.sync.stop()
+    }
+
+    @Test
+    fun aTapOnAFollowUpQuestionIsCheckedAgainstThatComment() = runBlocking {
+        val api = FakeItems(); api.failComments = true
+        val rig = make(api)
+        val asking = TrackerComment("ic_q", "it_1", ItemAuthor.AGENT, body = "Merge now?", actions = listOf("Merge", "Wait"))
+        rig.store.upsertItems(listOf(question()))
+        rig.store.replaceComments("it_1", listOf(asking))
+        rig.sync.start()
+        rig.sync.enqueueComment("it_1", "L1", "Merge", emptyList(), action = "Merge", replyTo = "ic_q")
+        waitUntil { rig.store.itemOutboxRows("it_1").firstOrNull()?.attempts == 1 }
+        api.detail("it_1", question(), listOf(asking.copy(body = "Merge and deploy now?")))
+        api.failComments = false
+        rig.states.value = SyncConnectionState.Running
+        waitUntil { rig.store.itemOutboxRows("it_1").firstOrNull()?.isRejected == true }
+        assertEquals(ItemsSync.TAP_CHANGED, rig.store.itemOutboxRows("it_1").single().rejectedReason)
+        assertEquals(1, api.commentTaps.size)
+        rig.sync.stop()
+    }
+
+    @Test
+    fun aTapThatWaitedKeepsWaitingWhileTheQuestionCannotBeRead() = runBlocking {
+        val api = FakeItems(); api.failComments = true
+        val rig = make(api, retryBaseMs = 20)
+        rig.store.upsertItems(listOf(question()))
+        rig.sync.start()
+        rig.sync.enqueueComment("it_1", "L1", "Go", emptyList(), action = "Go")
+        // No copy of the item can be fetched: every later pass stops at the check.
+        waitUntil { (rig.store.itemOutboxRows("it_1").firstOrNull()?.attempts ?: 0) >= 3 }
+        assertEquals("only the first try reached the send", 1, api.commentTaps.size)
+        assertFalse(rig.store.itemOutboxRows("it_1").single().isRejected)
+        rig.sync.stop()
+    }
+
+    @Test
+    fun aConsentAnswerIsNeverQueuedAndGoesAtOnceOrNotAtAll() = runBlocking {
+        val api = FakeItems(); api.failComments = true
+        val rig = make(api)
+        rig.store.upsertItems(listOf(question(actions = listOf("Approve", "Decline")).copy(labels = listOf(TrackerItem.CONSENT_LABEL))))
+        rig.sync.start()
+        assertFalse("the outbox refuses it", rig.sync.enqueueComment("it_1", "L1", "Approve", emptyList(), action = "Approve"))
+        assertTrue(rig.store.itemOutboxRows("it_1").isEmpty())
+
+        val offline = runCatching { rig.sync.sendTapNow("it_1", "L2", "Approve") }.exceptionOrNull()
+        assertTrue("no connection: it fails now", offline is JournalApiError.Transport)
+        assertEquals(ItemsSync.CONSENT_NEEDS_CONNECTION, ItemsSync.consentTapFailure(offline!!))
+        assertTrue("and nothing waits to be sent later", rig.store.itemOutboxRows("it_1").isEmpty())
+
+        api.failComments = false
+        rig.sync.sendTapNow("it_1", "L3", "Approve")
+        assertEquals("Approve" to null, api.commentTaps.last())
+        assertEquals("L3", api.commentCalls.last().second)
+        assertTrue(rig.store.itemOutboxRows("it_1").isEmpty())
+        rig.sync.stop()
+    }
+
     @Test
     fun queuedMultiSelectAnswerSurvivesTheOutboxAndIsSentAsSelected() = runBlocking {
         val api = FakeItems(); api.failComments = true

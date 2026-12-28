@@ -612,6 +612,18 @@ class ItemDetailViewModel(
             val stored = runCatching { store.itemFlow(itemID).first() }.getOrNull() ?: current
             if (pending == null && (current.chosenAction == label || stored.chosenAction == label)) return
             if (!sendSigned(stored, null, label)) return
+            if (stored.isConsentRequest) {
+                // The answer to a consent request goes now or not at all:
+                // it is never queued to be sent later.
+                try {
+                    sync.sendTapNow(itemID, UUID.randomUUID().toString(), label)
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (error: Throwable) {
+                    _error.value = ItemsSync.consentTapFailure(error)
+                }
+                return
+            }
             sync.enqueueComment(itemID, UUID.randomUUID().toString(), label, emptyList(), action = label, replyTo = null)
         }
     }
