@@ -253,7 +253,11 @@ class JournalTimelineService(
             }
             when (syncState) {
                 is SyncConnectionState.Offline -> TimelineSendState.Queued
-                else -> TimelineSendState.Sending
+                // No socket yet: only something already written to an
+                // earlier one is on its way.
+                is SyncConnectionState.Connecting ->
+                    if (row.attempts > 0) TimelineSendState.Sending else TimelineSendState.Queued
+                is SyncConnectionState.CatchingUp, is SyncConnectionState.Running -> TimelineSendState.Sending
             }
         }
 
