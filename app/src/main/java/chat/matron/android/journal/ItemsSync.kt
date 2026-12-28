@@ -682,9 +682,14 @@ class ItemsSync(
 
     override suspend fun sendTapNow(itemID: String, localID: String, label: String) {
         if (stopped) throw CancellationException("The tracker sync has stopped.")
-        val result = api.commentItem(itemID, label, emptyList(), idempotencyKey = localID, action = label, replyTo = null)
-        applyTapResult(result.item, result.comment, result.link, result.askId)
-        refreshItem(itemID)
+        // On this sync's own scope: a caller that goes away (the screen
+        // closing) stops waiting, but a request already on its way is not
+        // cut off with its outcome unknown and unrecorded.
+        scope.async {
+            val result = api.tapItemNow(itemID, label, localID)
+            applyTapResult(result.item, result.comment, result.link, result.askId)
+            refreshItem(itemID)
+        }.await()
     }
 
     override suspend fun retryComment(localID: String) {
@@ -898,9 +903,20 @@ class ItemsSync(
                         if (payload.question != null && hadToWait(row)) {
                             val detail = api.item(itemID)
                             if (stopped) return DrainOutcome.Clean
-                            val stale = staleTapReason(payload, detail)
+                            // The check has its answer: a retry's marker is
+                            // spent only now, not while the read could still
+                            // fail and leave the row to be sent unchecked.
+                            recheckOnRetry.remove(row.localID)
+                            // An earlier try may have landed with its answer
+                            // lost on the way back. The journal then already
+                            // shows this very answer (and may have closed the
+                            // item for it): send again with the same key,
+                            // which the journal answers without applying twice.
+                            val landed = row.attempts > 0 && isAlreadyTheAnswer(payload, detail)
+                            val stale = if (landed) null else staleTapReason(payload, detail)
                             if (stale != null) {
-                                if (payload.action == TrackerItem.SEEN_ACTION && payload.replyTo == null) {
+                                val seen = payload.action == TrackerItem.SEEN_ACTION && payload.replyTo == null
+                                if (seen && stale == TAP_CLOSED) {
                                     // Already read elsewhere: nothing to tell.
                                     store.itemOutboxDelete(row.localID)
                                 } else {
@@ -982,7 +998,7 @@ class ItemsSync(
     /// Whether [row] was held back before this send: an earlier try failed,
     /// or it has sat in the outbox longer than a tap made online would.
     private fun hadToWait(row: ItemOutboxEntity): Boolean =
-        recheckOnRetry.remove(row.localID) || row.attempts > 0 || System.currentTimeMillis() - row.createdAt > FRESH_TAP_MS
+        row.localID in recheckOnRetry || row.attempts > 0 || System.currentTimeMillis() - row.createdAt > FRESH_TAP_MS
 
     /// Refused rows the user asked to send again ([retryComment]).
     private val recheckOnRetry: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
@@ -1009,6 +1025,18 @@ class ItemsSync(
             val joined = (listOf(text) + labels).joinToString("\u001f")
             return java.security.MessageDigest.getInstance("SHA-256").digest(joined.toByteArray())
                 .joinToString("") { "%02x".format(it) }
+        }
+
+        /// Whether the journal's copy [now] already shows exactly this
+        /// tap's answer on the question it answered.
+        fun isAlreadyTheAnswer(payload: CommentPayload, now: ItemDetail): Boolean {
+            val answered = if (payload.replyTo != null) {
+                now.comments.firstOrNull { it.id == payload.replyTo }?.answeredLabels ?: return false
+            } else {
+                now.item.answeredLabels
+            }
+            val mine = payload.selected ?: listOfNotNull(payload.action)
+            return mine.isNotEmpty() && answered.toSet() == mine.toSet()
         }
 
         /// Why a queued tap must not be sent against the journal's current

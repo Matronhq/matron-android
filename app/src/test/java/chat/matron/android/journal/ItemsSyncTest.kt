@@ -55,6 +55,13 @@ private class FakeItems : ItemsProviding {
     private var _itemCalls = 0
 
     @Volatile var failComments = false
+    /// Answer [tapItemNow] the way the journal answers a consent tap: the
+    /// item, and no comment.
+    @Volatile var tapWithoutComment = false
+    override suspend fun tapItemNow(id: String, action: String, idempotencyKey: String): ItemTapResult {
+        val result = commentItem(id, action, emptyList(), idempotencyKey, action = action, replyTo = null, replaces = null, selected = null)
+        return ItemTapResult(result.item, if (tapWithoutComment) null else result.comment, result.link, result.askId)
+    }
     @Volatile var listError: Throwable? = null
     @Volatile var blockNextList = false
     @Volatile var blockNextItem = false
@@ -647,6 +654,32 @@ class ItemsSyncTest {
     }
 
     @Test
+    fun aSeenTapThatWaitedOnANoticeThatChangedIsKeptAsFailed() = runBlocking {
+        val api = FakeItems(); val rig = make(api)
+        val notice = question(actions = listOf(TrackerItem.SEEN_ACTION)).copy(kind = ItemKind.NOTICE)
+        tapOfflineThenReconnect(api, rig, notice, notice.copy(body = "Something else happened."), label = TrackerItem.SEEN_ACTION)
+        waitUntil { rig.store.itemOutboxRows("it_1").firstOrNull()?.isRejected == true }
+        assertEquals(ItemsSync.TAP_CHANGED, rig.store.itemOutboxRows("it_1").single().rejectedReason)
+        rig.sync.stop()
+    }
+
+    /// The first try reached the journal but its answer was lost. The item
+    /// now shows this very answer and no longer waits on the user: the tap
+    /// is sent again with the same key, not refused as out of date.
+    @Test
+    fun aTapWhoseFirstTryLandedIsSentAgainWithTheSameKey() = runBlocking {
+        val api = FakeItems(); val rig = make(api)
+        tapOfflineThenReconnect(
+            api, rig, question(),
+            question().copy(state = ItemState.CLOSED, awaiting = null, chosenAction = "Go"),
+        )
+        waitUntil { rig.store.itemOutboxRows("it_1").isEmpty() }
+        assertEquals(2, api.commentTaps.size)
+        assertEquals("the same key both times", listOf("L1", "L1"), api.commentCalls.map { it.second })
+        rig.sync.stop()
+    }
+
+    @Test
     fun aTapOnAFollowUpQuestionIsCheckedAgainstThatComment() = runBlocking {
         val api = FakeItems(); api.failComments = true
         val rig = make(api)
@@ -696,6 +729,14 @@ class ItemsSyncTest {
         api.failComments = false
         rig.sync.sendTapNow("it_1", "L3", "Approve")
         assertEquals("Approve" to null, api.commentTaps.last())
+
+        // The journal's answer to a consent tap carries no comment: that is
+        // an answer, not a failure.
+        api.tapWithoutComment = true
+        rig.sync.sendTapNow("it_1", "L4", "Approve")
+        assertEquals("L4", api.commentCalls.last().second)
+        api.tapWithoutComment = false
+        rig.sync.sendTapNow("it_1", "L3", "Approve")
         assertEquals("L3", api.commentCalls.last().second)
         assertTrue(rig.store.itemOutboxRows("it_1").isEmpty())
         rig.sync.stop()
