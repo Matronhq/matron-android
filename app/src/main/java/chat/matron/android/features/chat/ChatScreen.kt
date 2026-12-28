@@ -992,6 +992,7 @@ private fun TimelineRowView(
                     item = item,
                     resolveImage = { url -> chatVM.image(url) },
                     onRetry = { id -> chatVM.retrySend(id) },
+                    onDiscard = { id -> chatVM.discardSend(id) },
                     onTapImage = { model -> onPreviewImage(model) },
                     onTapFile = onTapFile,
                     onSaveFile = onSaveFile,
