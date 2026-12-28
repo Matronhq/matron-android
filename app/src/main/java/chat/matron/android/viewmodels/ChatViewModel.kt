@@ -467,6 +467,11 @@ class ChatViewModel(
 
     /// The chat's newest events are being fetched because it was opened (For
     /// you only): the screen shows a loading strip over the transcript.
+    /// Whether the app has no connection to the journal right now. The chat
+    /// says so above its messages, and an empty chat explains itself.
+    private val _isOffline = MutableStateFlow(false)
+    val isOffline: StateFlow<Boolean> = _isOffline.asStateFlow()
+
     private val _isFetchingLatest = MutableStateFlow(false)
     val isFetchingLatest: StateFlow<Boolean> = _isFetchingLatest.asStateFlow()
     private var emptyDebounceTask: Job? = null
@@ -1636,6 +1641,7 @@ class ChatViewModel(
         connectionTask?.cancel()
         connectionTask = scope.launch {
             timeline.connectionState().collect { state ->
+                _isOffline.value = state is SyncConnectionState.Offline
                 if (state is SyncConnectionState.Running) failedRequests.clear()
             }
         }

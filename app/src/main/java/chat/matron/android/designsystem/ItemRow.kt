@@ -180,11 +180,19 @@ fun ItemRow(
 /// has no `#num` (the server hasn't minted one yet) and needs a send-state
 /// caption [ItemRow] has no slot for.
 @Composable
-fun PendingItemRow(kind: ItemKind, title: String, isFailed: Boolean, modifier: Modifier = Modifier) {
+fun PendingItemRow(
+    kind: ItemKind,
+    title: String,
+    isFailed: Boolean,
+    modifier: Modifier = Modifier,
+    refusedReason: String? = null,
+    onRetry: () -> Unit = {},
+    onDiscard: () -> Unit = {},
+) {
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .semantics(mergeDescendants = true) { contentDescription = pendingItemRowLabel(title, isFailed) },
+            .semantics(mergeDescendants = true) { contentDescription = pendingItemRowLabel(title, isFailed, refusedReason) },
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.Top,
     ) {
@@ -198,15 +206,31 @@ fun PendingItemRow(kind: ItemKind, title: String, isFailed: Boolean, modifier: M
                 color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis,
             )
             Text(
-                pendingItemRowCaption(isFailed),
+                pendingItemRowCaption(isFailed, refusedReason),
                 style = MaterialTheme.typography.labelSmall,
-                color = if (isFailed) MatronRed else MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (refusedReason != null) MatronRed else MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (refusedReason != null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    androidx.compose.material3.TextButton(onClick = onRetry) { Text("Retry") }
+                    androidx.compose.material3.TextButton(onClick = onDiscard) { Text("Discard") }
+                }
+            }
         }
     }
 }
 
-fun pendingItemRowCaption(isFailed: Boolean): String = if (isFailed) "Failed — will retry" else "Sending…"
+/// A new item still on its way says it is sending, or waiting when an
+/// earlier try did not get through; only one the journal refused says
+/// failed, with the journal's reason.
+fun pendingItemRowCaption(isFailed: Boolean, refusedReason: String? = null): String = when {
+    refusedReason != null -> "Failed: $refusedReason"
+    isFailed -> "Waiting to send"
+    else -> "Sending…"
+}
 
-fun pendingItemRowLabel(title: String, isFailed: Boolean): String =
-    "$title, ${if (isFailed) "failed, will retry" else "sending"}"
+fun pendingItemRowLabel(title: String, isFailed: Boolean, refusedReason: String? = null): String = when {
+    refusedReason != null -> "$title, failed: $refusedReason"
+    isFailed -> "$title, waiting to send"
+    else -> "$title, sending"
+}

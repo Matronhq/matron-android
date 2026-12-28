@@ -55,6 +55,10 @@ private class FakeItems : ItemsProviding {
     private var _itemCalls = 0
 
     @Volatile var failComments = false
+    /// What every create fails with, while set.
+    @Volatile var createError: Throwable? = null
+    private var _createCalls = 0
+    val createCalls: Int get() = synchronized(lock) { _createCalls }
     @Volatile var listError: Throwable? = null
     @Volatile var blockNextList = false
     @Volatile var blockNextItem = false
@@ -128,6 +132,8 @@ private class FakeItems : ItemsProviding {
             if (blockNextCreate) { blockNextCreate = false; CompletableDeferred<Unit>().also { _createGate = it } } else null
         }
         gate?.await()
+        createError?.let { throw it }
+        synchronized(lock) { _createCalls += 1 }
         return TrackerItem(id = "it_new", num = 9, kind = new.kind, title = new.title, originConvoID = new.convoID)
     }
 
@@ -723,6 +729,52 @@ class ItemsSyncTest {
         rig.sync.drainOutbox()
         rig.sync.drainOutbox()
         assertEquals("a refused row is never sent again on its own", 1, api.commentCalls.count { it.first == "it_bad" })
+    }
+
+    /// A new item the journal refuses is kept as failed, with the reason,
+    /// for the user to retry or discard: never deleted behind their back.
+    @Test
+    fun aRefusedNewItemIsKeptAsFailedUntilRetriedOrDiscarded() = runBlocking {
+        val api = FakeItems()
+        api.createError = JournalApiError.Http(400, "bad_request")
+        val rig = make(api)
+        val new = NewItem(kind = ItemKind.TASK, title = "Do X", body = "", attachments = emptyList(), convoID = "c1")
+        assertTrue(rig.sync.enqueueCreate("L1", new))
+        waitUntil { rig.store.itemOutboxRow("L1")?.isRejected == true }
+        val kept = rig.store.itemOutboxRow("L1")!!
+        assertEquals("The server refused it (HTTP 400).", kept.rejectedReason)
+        assertEquals("Do X", MatronJson.decodeFromString(ItemsSync.CreatePayload.serializer(), kept.payloadJson).title)
+        assertFalse("it waits on the user, not on a connection", rig.sync.hasPendingOutbox())
+
+        // Retry sends it again; this time the journal takes it.
+        api.createError = null
+        rig.sync.retryComment("L1")
+        waitUntil { rig.store.itemOutboxRow("L1") == null }
+        assertEquals(1, api.createCalls)
+
+        // Discard removes a refused one for good.
+        api.createError = JournalApiError.Http(400, "bad_request")
+        assertTrue(rig.sync.enqueueCreate("L2", new))
+        waitUntil { rig.store.itemOutboxRow("L2")?.isRejected == true }
+        rig.sync.discardComment("L2")
+        assertNull(rig.store.itemOutboxRow("L2"))
+        rig.sync.stop()
+    }
+
+    /// What a background wake asks before draining: queued rows count,
+    /// and the drain it then runs empties them.
+    @Test
+    fun theItemOutboxReportsWhatIsStillToSendAndADrainEmptiesIt() = runBlocking {
+        val api = FakeItems(); api.failComments = true
+        val rig = make(api)
+        assertFalse(rig.sync.hasPendingOutbox())
+        rig.sync.enqueueComment("it_1", "L1", "written offline", emptyList())
+        assertTrue(rig.sync.hasPendingOutbox())
+        api.failComments = false
+        rig.sync.drainOutbox()
+        assertFalse(rig.sync.hasPendingOutbox())
+        assertEquals("L1", api.commentCalls.last().second)
+        rig.sync.stop()
     }
 
     /// A 409 on a reply (a closed item, say) is a refusal like any other 4xx:

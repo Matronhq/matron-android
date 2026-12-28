@@ -451,6 +451,9 @@ interface MetaDao {
     @Query("DELETE FROM meta WHERE key LIKE :prefix || '%'")
     suspend fun deleteWithPrefix(prefix: String)
 
+    @Query("SELECT * FROM meta WHERE key LIKE :prefix || '%'")
+    suspend fun withPrefix(prefix: String): List<MetaEntity>
+
     @Query("DELETE FROM meta")
     suspend fun deleteAll()
 }

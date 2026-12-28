@@ -304,6 +304,33 @@ class JournalTimelineServiceTest {
         engine.endSync()
     }
 
+    @Test fun aChatReadOfflineSendsItsReadMarkerAtTheNextConnect() = runBlocking {
+        val store = makeStore()
+        store.applyJournal(ev(1, payload = body("a")))
+        store.applyJournal(ev(2, payload = body("b")))
+        val api = JournalApi("https://x")
+        val connector = FakeConnector(emptyList())
+        val offline = makeEngine(store, connector, api)
+        val service = JournalTimelineService("c1", store, offline, api, makeSession())
+
+        // No connection: the marker is remembered, furthest read only.
+        service.markAsRead()
+        assertEquals(mapOf("c1" to 2L), store.owedReadMarkers())
+        store.oweReadMarker("c1", 1)
+        assertEquals("an older read never replaces a later one", mapOf("c1" to 2L), store.owedReadMarkers())
+
+        // Connected (as after a relaunch: a new engine on the same store).
+        val socket = FakeWebSocketConnection().also { it.serve(helloOK(2)) }
+        val engine = makeEngine(store, FakeConnector(listOf(socket)), api)
+        engine.beginSync(); engine.waitUntilReady()
+        waitUntil { socket.sent.any { parseJsonObjectOrNull(it)?.stringOrNull("op") == "read_marker" } }
+        val sent = socket.sent.mapNotNull { parseJsonObjectOrNull(it) }.single { it.stringOrNull("op") == "read_marker" }
+        assertEquals(2L, sent.longOrNull("up_to_seq"))
+        assertEquals("c1", sent.stringOrNull("convo_id"))
+        waitUntil { store.owedReadMarkers().isEmpty() }
+        engine.endSync()
+    }
+
     @Test fun markAsReadSendsReadMarkerWithMaxSeq() = runBlocking {
         val store = makeStore()
         store.applyJournal(ev(1, payload = body("a")))

@@ -679,9 +679,39 @@ class JournalSyncEngine(
             do {
                 synchronized(lock) { flushRequestedWhileBusy = false }
                 drainOutbox()
+                flushOwedReadMarkers()
             } while (synchronized(lock) { flushRequestedWhileBusy })
         } finally {
             synchronized(lock) { flushingOutbox = false }
+        }
+    }
+
+    /// Tells the journal [convoID] is read up to [upToSeq]. With no
+    /// connection the marker is remembered and sent at the next connect,
+    /// so a chat read offline does not come back as unread on other devices
+    /// (or here, when the journal's own count is next taken).
+    suspend fun markRead(convoID: String, upToSeq: Long) {
+        try {
+            sendOp(ClientOp.ReadMarker(convoID, upToSeq))
+        } catch (offline: JournalSyncError.Offline) {
+            store.oweReadMarker(convoID, upToSeq)
+        }
+    }
+
+    /// Sends the read markers remembered while offline. One that cannot be
+    /// written stays owed for the next connection.
+    private suspend fun flushOwedReadMarkers() {
+        val owed = runCatching { store.owedReadMarkers() }.getOrDefault(emptyMap())
+        for ((convoID, seq) in owed) {
+            val connection = synchronized(lock) { liveConnection } ?: return
+            try {
+                connection.send(ClientOp.ReadMarker(convoID, seq))
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Throwable) {
+                return
+            }
+            runCatching { store.clearOwedReadMarker(convoID, seq) }
         }
     }
 

@@ -642,6 +642,20 @@ class ChatViewModelTest {
         assertEquals(2, media.requested.size)
     }
 
+    @Test
+    fun theChatKnowsWhenThereIsNoConnection() = vmTest { scope ->
+        val fake = FakeTimelineService()
+        fake.snapshotsToEmit = listOf(emptyList())
+        val vm = makeVM(scope, fake)
+        vm.start().join()
+        assertFalse(vm.isOffline.value)
+        waitUntil { fake.connectionStateFlow.subscriptionCount.value > 0 }
+        fake.emitConnectionState(SyncConnectionState.Offline("no connection"))
+        waitUntil { vm.isOffline.value }
+        fake.emitConnectionState(SyncConnectionState.Connecting)
+        waitUntil { !vm.isOffline.value }
+    }
+
     // MARK: - writeTempFile
 
     @Test

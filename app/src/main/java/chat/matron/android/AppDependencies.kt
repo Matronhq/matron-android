@@ -869,6 +869,18 @@ class AppDependencies(
     /** Whether the session's offline outbox still holds unsent messages (the share screen waits on it). */
     suspend fun hasPendingOutbox(session: UserSession): Boolean = core(session).engine.hasPendingOutbox()
 
+    /**
+     * Sends what the item outbox holds (replies, taps and new items written
+     * offline), bounded for a background wake. Without it they would wait
+     * until the app is next opened. Returns whether anything is still queued.
+     */
+    suspend fun drainItemOutbox(session: UserSession, budgetMs: Long = 20_000): Boolean {
+        val items = core(session).itemsSync
+        if (!items.hasPendingOutbox()) return false
+        withTimeoutOrNull(budgetMs) { items.drainOutbox() }
+        return items.hasPendingOutbox()
+    }
+
     fun chatService(session: UserSession): ChatService {
         val core = core(session)
         return JournalChatService(store = core.store, engine = core.engine)

@@ -26,8 +26,9 @@ import androidx.compose.ui.unit.dp
 /// Mirrors iOS's `ContentUnavailableView` "intentionally empty" convention:
 /// a large muted icon over a title and a call-to-action line.
 @Composable
-fun EmptyChatPlaceholder(botName: String, modifier: Modifier = Modifier) {
-    val label = "No messages yet. Say hi to $botName below."
+fun EmptyChatPlaceholder(botName: String, modifier: Modifier = Modifier, offline: Boolean = false) {
+    val (title, detail) = emptyChatText(botName, offline)
+    val label = "$title $detail"
     Column(
         modifier
             .fillMaxSize()
@@ -43,13 +44,13 @@ fun EmptyChatPlaceholder(botName: String, modifier: Modifier = Modifier) {
             tint = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Text(
-            "No messages yet",
+            title.removeSuffix("."),
             style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.padding(top = 12.dp),
         )
         Text(
-            "Say hi to $botName below.",
+            detail,
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
@@ -57,3 +58,13 @@ fun EmptyChatPlaceholder(botName: String, modifier: Modifier = Modifier) {
         )
     }
 }
+
+/// The empty chat's two lines. With no connection an empty chat is far
+/// more likely one this phone never loaded than one with nothing in it, so
+/// it says that instead of inviting a first message.
+fun emptyChatText(botName: String, offline: Boolean): Pair<String, String> =
+    if (offline) "You're offline." to "This chat hasn't been loaded on this phone yet."
+    else "No messages yet." to "Say hi to $botName below."
+
+/// The line a chat shows above its messages while there is no connection.
+const val CHAT_OFFLINE_NOTICE = "You're offline. Showing what's saved on this phone."
