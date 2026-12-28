@@ -1,5 +1,6 @@
 package chat.matron.android.viewmodels
 
+import chat.matron.android.journal.QueuedMediaAttachment
 import chat.matron.android.chat.TimelineService
 import chat.matron.android.models.AttachmentBatchTag
 import chat.matron.android.models.AttachmentLimits
@@ -12,6 +13,7 @@ import java.io.File
 import java.util.UUID
 import kotlin.time.Duration
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -123,10 +125,16 @@ class ComposerViewModel(
         }
     }
 
+    /// The message being handed to the send queue. Until the queue has it,
+    /// the saved reply keeps it (ahead of anything typed since), so stopping
+    /// the app in between loses neither the words nor the files.
+    private var beingQueued: UnsentReply? = null
+
     private fun persistUnsent() {
         val store = unsentReplies ?: return
         if (restoringUnsent) return
-        store.save(unsentPlace, UnsentReply(input, _stagedAttachments.value), unsentEpoch)
+        val box = UnsentReply(input, _stagedAttachments.value)
+        store.save(unsentPlace, beingQueued?.let { UnsentReplyStore.merge(it, box) } ?: box, unsentEpoch)
     }
 
     /// Whether [send] would do anything — an attachment alone is a valid message.
@@ -257,6 +265,7 @@ class ComposerViewModel(
             // clear leaves a window where a focused field writes its cached value
             // back over it (the message sent, but the text stayed in the field).
             val pending = input
+            if (attachments.isNotEmpty() && timeline.queuesMedia) beingQueued = UnsentReply(pending, attachments)
             input = ""
             tray = emptyList()
             folderSuggestionsSuppressedFor = null
@@ -265,6 +274,8 @@ class ComposerViewModel(
             try {
                 if (attachments.isEmpty()) {
                     timeline.sendText(trimmed)
+                } else if (timeline.queuesMedia) {
+                    queueAttachments(attachments, trimmed)
                 } else {
                     sendAttachments(attachments, trimmed)
                 }
@@ -294,8 +305,44 @@ class ComposerViewModel(
                 restoreInput(pending)
             }
         } finally {
+            if (beingQueued != null) {
+                // Queued, or put back in the box above: either way the saved
+                // reply is now just what the box holds.
+                beingQueued = null
+                persistUnsent()
+            }
             _isSending.value = false
         }
+    }
+
+    /// Hands the attachments to the send queue, with the caption on the
+    /// first. Returns as soon as they are stored: the composer is free again
+    /// while they upload, and being offline is not an error. Only a failure
+    /// to store them (a full disk) comes back, with every file still staged.
+    private suspend fun queueAttachments(attachments: List<StagedAttachment>, caption: String) {
+        try {
+            // Storing is quick and local, and must not be half-seen: a
+            // caller cancelled mid-way would otherwise be told "not stored"
+            // for a message that is in the queue, and put it back in the box
+            // as well. So it runs to its end; cancellation is felt after.
+            withContext(NonCancellable) {
+                timeline.queueMedia(
+                    attachments.map {
+                        QueuedMediaAttachment(
+                            file = it.file, isImage = it.isImage, name = it.filename,
+                            contentType = it.mimeType, batch = it.batchTag,
+                        )
+                    },
+                    caption.takeIf { it.isNotEmpty() },
+                )
+            }
+        } catch (cancel: CancellationException) {
+            throw AttachmentSendCancelled(unsent = attachments, captionDelivered = false).apply { initCause(cancel) }
+        } catch (error: Throwable) {
+            throw AttachmentSendFailure(underlying = error, unsent = attachments, captionDelivered = false)
+        }
+        // The files have moved into the queue; this clears the empty folders.
+        attachments.forEach { it.deleteStagedCopy() }
     }
 
     private var commandInFlight = false
@@ -518,8 +565,15 @@ class ComposerViewModel(
     /// data loss with nothing to show for it.
     private suspend fun sendUnstagedVoiceNote(file: File) {
         try {
-            timeline.sendAttachment(file, "voice-note.m4a", "audio/mp4", isImage = false, caption = null,
-                batch = null, progress = null)
+            if (timeline.queuesMedia) {
+                timeline.queueMedia(
+                    listOf(QueuedMediaAttachment(file, isImage = false, name = "voice-note.m4a", contentType = "audio/mp4")),
+                    caption = null,
+                )
+            } else {
+                timeline.sendAttachment(file, "voice-note.m4a", "audio/mp4", isImage = false, caption = null,
+                    batch = null, progress = null)
+            }
             _sendError.value = null
             runCatching { file.delete() }
         } catch (cancel: CancellationException) {
