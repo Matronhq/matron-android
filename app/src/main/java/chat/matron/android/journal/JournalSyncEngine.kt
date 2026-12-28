@@ -601,7 +601,13 @@ class JournalSyncEngine(
         val work = async { block() }
         // The network may have changed between the caller reading the epoch
         // and this registration, with nothing yet for [reconnectNow] to cancel.
-        val alreadyChanged = synchronized(lock) { handshake = work; networkEpoch != startedAt }
+        val alreadyChanged = synchronized(lock) {
+            handshake = work
+            // Whatever way this attempt now ends (cancelled here, or failed
+            // by itself first), the next one follows at once, not after a
+            // backoff.
+            (networkEpoch != startedAt).also { if (it) pathChangeReconnect = true }
+        }
         if (alreadyChanged) work.cancel()
         try {
             work.await()
@@ -639,21 +645,26 @@ class JournalSyncEngine(
         // charged to a queued answer written before or after. The place is
         // taken BEFORE the write (a refusal can come back at once) and
         // given up if the write fails.
-        val directID = (op as? ClientOp.PromptReply)?.let { reply ->
-            synchronized(lock) {
-                val id = "direct:" + java.util.UUID.randomUUID()
-                directPromptReplies[id] = DirectPromptReply(reply.convoID, reply.targetSeq, reply.choice, reply.text)
-                promptRepliesThisConnection.add(id)
-                id
+        if (op is ClientOp.PromptReply) {
+            // Taking the place and writing are one step ([promptWriteMutex]),
+            // shared with the queued answers' writes: the order of places is
+            // then the order on the wire.
+            promptWriteMutex.withLock {
+                val directID = synchronized(lock) {
+                    val id = "direct:" + java.util.UUID.randomUUID()
+                    directPromptReplies[id] = DirectPromptReply(op.convoID, op.targetSeq, op.choice, op.text)
+                    promptRepliesThisConnection.add(id)
+                    id
+                }
+                try {
+                    connection.send(op)
+                } catch (e: Throwable) {
+                    synchronized(lock) { promptRepliesThisConnection.remove(directID); directPromptReplies.remove(directID) }
+                    throw e
+                }
             }
-        }
-        try {
+        } else {
             connection.send(op)
-        } catch (e: Throwable) {
-            if (directID != null) {
-                synchronized(lock) { promptRepliesThisConnection.remove(directID); directPromptReplies.remove(directID) }
-            }
-            throw e
         }
         // Media shares the `op:"send"` wire namespace with outbox flushes, so
         // it must take its slot in the rejection-attribution FIFO.
@@ -677,6 +688,10 @@ class JournalSyncEngine(
     private val directPromptReplies = mutableMapOf<String, DirectPromptReply>()
     private data class DirectPromptReply(val convoID: String, val targetSeq: Long, val choice: String?, val text: String?)
     private val promptFlushMutex = Mutex()
+
+    /// Held across "take a place in [promptRepliesThisConnection]" and the
+    /// socket write, for queued and directly sent answers alike.
+    private val promptWriteMutex = Mutex()
 
     /// Answers a prompt, durably: the answer is stored first and stays
     /// queued until the journal's own `prompt_reply` row for it is seen, so
@@ -739,8 +754,16 @@ class JournalSyncEngine(
             // by its journal row.
             promptReplies.markAttempt(entry.id)
             try {
-                connection.send(ClientOp.PromptReply(entry.convoID, entry.targetSeq, entry.choice, entry.text))
-                synchronized(lock) { promptRepliesThisConnection.add(entry.id) }
+                promptWriteMutex.withLock {
+                    // The place before the write: a refusal can come straight back.
+                    synchronized(lock) { promptRepliesThisConnection.add(entry.id) }
+                    try {
+                        connection.send(ClientOp.PromptReply(entry.convoID, entry.targetSeq, entry.choice, entry.text))
+                    } catch (e: Throwable) {
+                        synchronized(lock) { promptRepliesThisConnection.remove(entry.id) }
+                        throw e
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
