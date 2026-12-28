@@ -226,6 +226,56 @@ data class SummaryEntryEntity(
     }
 }
 
+/// One attachment waiting to be sent: the media twin of [OutboxEntity].
+///
+/// A row is written before anything touches the network, with the file moved
+/// into the queue's own folder (`MediaOutboxFiles`), so a photo, file or voice
+/// note sent with no connection (or a flaky one) is kept across relaunches and
+/// goes out by itself when the connection returns. Every attempt uses the
+/// row's own `local_id`: the server folds it into the event's idempotency key,
+/// so a resend of something that did land is dropped there. The row is
+/// deleted only when the own-sender journal frame carrying its `blob_ref` is
+/// applied.
+///
+/// Several attachments sent as one message are one row each, sharing
+/// [createdAt] and ordered by [position]; their batch fields tell the
+/// receiving side to gather them back into one message.
+@Entity(tableName = "media_outbox", indices = [Index("convo_id")])
+data class MediaOutboxEntity(
+    @PrimaryKey
+    @ColumnInfo(name = "local_id") val localID: String,
+    @ColumnInfo(name = "convo_id") val convoID: String,
+    @ColumnInfo(name = "created_at") val createdAt: Long,
+    /// Order inside one message (rows that share [createdAt]).
+    val position: Int,
+    /// The file's name inside the queue's folder. A name, not a path.
+    val file: String,
+    /// The wire kind: `"image"` or `"file"`.
+    val type: String,
+    val name: String,
+    @ColumnInfo(name = "content_type") val contentType: String,
+    val size: Long,
+    val caption: String?,
+    @ColumnInfo(name = "batch_id") val batchID: String?,
+    @ColumnInfo(name = "batch_index") val batchIndex: Int?,
+    @ColumnInfo(name = "batch_total") val batchTotal: Int?,
+    /// Set once the bytes are uploaded, so a later attempt sends the same
+    /// upload again instead of making another.
+    @ColumnInfo(name = "blob_ref") val blobRef: String?,
+    /// [OutboxEntity.STATE_QUEUED] or [OutboxEntity.STATE_FAILED].
+    val state: String,
+    val attempts: Int,
+    @ColumnInfo(name = "last_error") val lastError: String?,
+) {
+    val created: Instant get() = Instant.ofEpochMilli(createdAt)
+
+    val isImage: Boolean get() = type == "image"
+
+    /// A recording the app made: the same test the timeline applies to a
+    /// delivered row (an own audio file).
+    val isVoiceNote: Boolean get() = type == "file" && contentType.lowercase().startsWith("audio/")
+}
+
 /// Key/value scalar store (holds the sync cursor). Value is TEXT and parsed by
 /// callers, matching GRDB's `Int64.fetchOne` coercion of a TEXT column.
 @Entity(tableName = "meta")
