@@ -912,6 +912,7 @@ class JournalStore(
     /// [wipeOutbox] separately.
     suspend fun wipe() {
         db.withTransaction { wipeInTransaction() }
+        historyConfirmedSeqs.clear()
     }
 
     /// Replaces the whole mirror with a fresh snapshot in ONE transaction:
@@ -928,10 +929,12 @@ class JournalStore(
             metaDao.upsert(MetaEntity(CURSOR_KEY, headSeq.toString()))
             replaceAgents(agents)
         }
+        // Only once the swap has committed: after a rollback the old events
+        // are still there, and so must be what is known about them.
+        historyConfirmedSeqs.clear()
     }
 
     private suspend fun wipeInTransaction() {
-        historyConfirmedSeqs.clear()
         eventDao.deleteAll()
         conversationDao.deleteAll()
         metaDao.deleteAll()

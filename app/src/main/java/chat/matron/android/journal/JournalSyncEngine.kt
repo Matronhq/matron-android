@@ -2045,6 +2045,13 @@ class JournalSyncEngine(
     /// the status replay cache.
     private suspend fun rebuildMirror() {
         val settings = synchronized(lock) { settingsEpoch }
+        // Fenced before the fetch as well as after it: a summaries refresh
+        // already in flight must not pass its epoch check while the snapshot
+        // is on its way and then write old rows over the new mirror.
+        synchronized(lock) {
+            refreshJob?.cancel()
+            storeEpoch += 1
+        }
         val snapshot = api.snapshot()
         synchronized(lock) {
             refreshJob?.cancel()
