@@ -261,4 +261,20 @@ class JournalStoreOutboxTest {
         store.applyJournal(ownText(5, "ok"))
         assertTrue(store.outboxPending().isEmpty())
     }
+
+    @Test
+    fun replacingTheMirrorWithASnapshotKeepsUnsentMessages() = runBlocking {
+        val store = JournalStore(MatronDatabase.inMemory(ApplicationProvider.getApplicationContext()), ownSender = "user:alice")
+        store.applyColdSnapshot(listOf(ConvoSummaryDTO("c1", "Old", "running", 0, "", 0)), headSeq = 0)
+        store.applyJournal(JournalEvent(1, "c1", java.time.Instant.now(), "agent:a", "text",
+            parseJsonObjectOrNull("""{"body":"m1"}""")!!))
+        store.outboxInsert("l1", "c1", "not sent yet")
+
+        store.replaceWithSnapshot(listOf(ConvoSummaryDTO("c2", "New", "running", 40, "", 0)), headSeq = 40, agents = null)
+
+        assertEquals(40L, store.cursor())
+        assertEquals(listOf("c2"), store.conversations().map { it.id })
+        assertTrue(store.events("c1").isEmpty())
+        assertEquals(listOf("l1"), store.outboxPending().map { it.localID })
+    }
 }

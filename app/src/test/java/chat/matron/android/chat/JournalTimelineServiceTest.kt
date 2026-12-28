@@ -29,6 +29,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
@@ -521,6 +522,24 @@ class JournalTimelineServiceTest {
         service.discardSend("echo:F")
         waitUntil { store.outboxRows("c1").isEmpty() }
         assertTrue("discard removes the unsent message", store.outboxRows("c1").isEmpty())
+    }
+
+    @Test fun answeringAPromptOfflineQueuesItForThisConversation() = runBlocking {
+        val store = makeStore()
+        val api = JournalApi("https://x")
+        val engine = makeEngine(store, FakeConnector(emptyList()), api)
+        val service = JournalTimelineService("c1", store, engine, api, makeSession())
+        val other = JournalTimelineService("c2", store, engine, api, makeSession())
+
+        // No connection: kept, not an error.
+        service.sendButtonResponse(listOf("Yes"), inReplyTo = "3")
+        service.sendText("because", inReplyTo = "4")
+
+        val pending = service.pendingPromptReplies().first()
+        assertEquals(listOf(3L, 4L), pending.map { it.targetSeq })
+        assertEquals(listOf("Yes", null), pending.map { it.choice })
+        assertEquals(listOf(null, "because"), pending.map { it.text })
+        assertTrue(other.pendingPromptReplies().first().isEmpty())
     }
 
     @Test fun sendButtonResponseRejectsNonNumericPromptID() = runBlocking {

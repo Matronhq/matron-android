@@ -235,6 +235,10 @@ interface EventDao {
     @Query("SELECT * FROM event WHERE convo_id = :convoID ORDER BY seq")
     suspend fun forConversation(convoID: String): List<EventEntity>
 
+    /// A conversation's events of one type after [afterSeq], oldest first.
+    @Query("SELECT * FROM event WHERE convo_id = :convoID AND type = :type AND seq > :afterSeq ORDER BY seq ASC")
+    suspend fun ofTypeAfter(convoID: String, type: String, afterSeq: Long): List<EventEntity>
+
     @Query("SELECT * FROM event WHERE convo_id = :convoID ORDER BY seq")
     fun forConversationFlow(convoID: String): Flow<List<EventEntity>>
 

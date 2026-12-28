@@ -21,6 +21,12 @@ class FakeSnapshotSource(
     @Volatile
     var gatedResponse: SnapshotResponse? = null
 
+    /// When set, every snapshot request fails with it (no connection).
+    @Volatile
+    var failure: Throwable? = null
+
+    val requests: Int get() = count.get()
+
     val gateReached = CompletableDeferred<Unit>()
     private val release = CompletableDeferred<Unit>()
     private val count = AtomicInteger(0)
@@ -31,6 +37,7 @@ class FakeSnapshotSource(
 
     override suspend fun snapshot(): SnapshotResponse {
         val myIndex = count.incrementAndGet()
+        failure?.let { throw it }
         if (gatedRequestIndex == myIndex) {
             gateReached.complete(Unit)
             release.await()
