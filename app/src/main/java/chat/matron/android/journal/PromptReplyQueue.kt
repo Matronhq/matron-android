@@ -70,6 +70,9 @@ class PromptReplyQueue(private val file: File? = null) {
     fun markRefused(id: String, reason: String) =
         update { list -> list.map { if (it.id == id) it.copy(refusedReason = reason) else it } }
 
+    /// The user's retry of a refused answer: queued again under its own id.
+    fun clearRefusal(id: String) = update { list -> list.map { if (it.id == id) it.copy(refusedReason = null) else it } }
+
     fun remove(id: String) = update { list -> list.filterNot { it.id == id } }
 
     /// The journal's own row for an answer arrived: the oldest written entry

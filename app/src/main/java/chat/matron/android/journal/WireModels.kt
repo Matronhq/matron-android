@@ -696,6 +696,10 @@ sealed interface ClientOp {
         val targetSeq: Long,
         val choice: String?,
         val text: String?,
+        /// The answer's own id, the same on every attempt (1 to 128
+        /// characters). [JournalSyncEngine.sendOp] gives a directly sent
+        /// answer one when the caller did not.
+        val localID: String? = null,
     ) : ClientOp
     data class ReadMarker(val convoID: String, val upToSeq: Long) : ClientOp
     data class Ack(val cursor: Long) : ClientOp
@@ -754,6 +758,9 @@ sealed interface ClientOp {
                 put("target_seq", targetSeq)
                 put("choice", choice?.let { JsonPrimitive(it) } ?: JsonNull)
                 put("text", text?.let { JsonPrimitive(it) } ?: JsonNull)
+                // One id for the answer's whole life. A journal that knows
+                // it stores a repeat once; an older one ignores the field.
+                localID?.let { put("local_id", it) }
             }
             is ReadMarker -> buildJsonObject {
                 put("op", "read_marker")

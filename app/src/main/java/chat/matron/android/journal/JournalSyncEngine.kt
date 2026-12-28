@@ -668,7 +668,9 @@ class JournalSyncEngine(
                     id
                 }
                 try {
-                    connection.send(op)
+                    // A direct answer is written once; it still carries an
+                    // id of its own, like every prompt answer.
+                    connection.send(if (op.localID == null) op.copy(localID = java.util.UUID.randomUUID().toString()) else op)
                 } catch (e: Throwable) {
                     synchronized(lock) { promptRepliesThisConnection.remove(directID); directPromptReplies.remove(directID) }
                     throw e
@@ -726,9 +728,10 @@ class JournalSyncEngine(
 
     /// The user's retry of an answer the journal refused.
     suspend fun retryPromptReply(id: String) {
-        val entry = promptReplies.entry(id) ?: return
-        promptReplies.remove(id)
-        sendPromptReply(entry.convoID, entry.targetSeq, entry.choice, entry.text)
+        promptReplies.entry(id) ?: return
+        // The same answer, so the same id: it goes back in the queue as it is.
+        promptReplies.clearRefusal(id)
+        if (synchronized(lock) { liveConnection } != null) scope.launch { flushPromptReplies() }
     }
 
     fun discardPromptReply(id: String) {
@@ -769,7 +772,8 @@ class JournalSyncEngine(
                     // The place before the write: a refusal can come straight back.
                     synchronized(lock) { promptRepliesThisConnection.add(entry.id) }
                     try {
-                        connection.send(ClientOp.PromptReply(entry.convoID, entry.targetSeq, entry.choice, entry.text))
+                        // The queued row's id, the same on every attempt.
+                        connection.send(ClientOp.PromptReply(entry.convoID, entry.targetSeq, entry.choice, entry.text, localID = entry.id))
                     } catch (e: Throwable) {
                         synchronized(lock) { promptRepliesThisConnection.remove(entry.id) }
                         throw e
