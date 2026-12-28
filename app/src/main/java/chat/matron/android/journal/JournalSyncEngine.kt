@@ -562,6 +562,9 @@ class JournalSyncEngine(
         val conn = synchronized(lock) {
             attempt = 0
             if (!networkChanged) return@synchronized null
+            // Counted even with nothing to close: a connection being set up
+            // right now is checked against this before it is used.
+            networkEpoch += 1
             if (liveConnection != null) {
                 pathChangeReconnect = true
                 liveConnection
@@ -582,19 +585,35 @@ class JournalSyncEngine(
     /// The connect-and-hello in progress, if any. Guarded by `lock`.
     private var handshake: Job? = null
 
+    /// Goes up at every network change ([reconnectNow]). A connection is
+    /// only used if it was set up entirely within one value. Guarded by `lock`.
+    private var networkEpoch = 0
+
     /// The network changed under a handshake ([reconnectNow]); the loop
     /// connects again at once.
     private class HandshakeAbandoned : Exception("The network changed while connecting.")
 
     /// Runs the connect-and-hello so that [reconnectNow] can give it up.
-    private suspend fun <T> abandonableHandshake(block: suspend () -> T): T = supervisorScope {
+    /// [startedAt] is [networkEpoch] as the attempt began; [discard] closes
+    /// a result that was produced but will never be handed to the caller.
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private suspend fun <T> abandonableHandshake(startedAt: Int, discard: (T) -> Unit, block: suspend () -> T): T = supervisorScope {
         val work = async { block() }
-        synchronized(lock) { handshake = work }
+        // The network may have changed between the caller reading the epoch
+        // and this registration, with nothing yet for [reconnectNow] to cancel.
+        val alreadyChanged = synchronized(lock) { handshake = work; networkEpoch != startedAt }
+        if (alreadyChanged) work.cancel()
         try {
             work.await()
         } catch (e: CancellationException) {
+            // The attempt may have finished just as this wait was called
+            // off: its socket is then nobody's, and must not stay open.
+            if (work.isCompleted && !work.isCancelled) runCatching { discard(work.getCompleted()) }
             // Cancelled from [reconnectNow], not with the loop itself.
-            if (work.isCancelled && currentCoroutineContext().isActive) throw HandshakeAbandoned()
+            if (work.isCancelled && currentCoroutineContext().isActive) {
+                synchronized(lock) { pathChangeReconnect = true }
+                throw HandshakeAbandoned()
+            }
             throw e
         } finally {
             synchronized(lock) { if (handshake === work) handshake = null }
@@ -614,17 +633,27 @@ class JournalSyncEngine(
 
     suspend fun sendOp(op: ClientOp) {
         val connection = synchronized(lock) { liveConnection } ?: throw JournalSyncError.Offline
-        connection.send(op)
         // An answer sent directly (a queued message's Edit, Save or Cancel)
         // shares the `prompt_reply` refusal namespace with queued answers:
         // it takes its place in the order, so a refusal of it is not
-        // charged to a queued answer written before or after.
-        if (op is ClientOp.PromptReply) {
+        // charged to a queued answer written before or after. The place is
+        // taken BEFORE the write (a refusal can come back at once) and
+        // given up if the write fails.
+        val directID = (op as? ClientOp.PromptReply)?.let { reply ->
             synchronized(lock) {
                 val id = "direct:" + java.util.UUID.randomUUID()
-                directPromptReplies[id] = DirectPromptReply(op.convoID, op.targetSeq, op.choice, op.text)
+                directPromptReplies[id] = DirectPromptReply(reply.convoID, reply.targetSeq, reply.choice, reply.text)
                 promptRepliesThisConnection.add(id)
+                id
             }
+        }
+        try {
+            connection.send(op)
+        } catch (e: Throwable) {
+            if (directID != null) {
+                synchronized(lock) { promptRepliesThisConnection.remove(directID); directPromptReplies.remove(directID) }
+            }
+            throw e
         }
         // Media shares the `op:"send"` wire namespace with outbox flushes, so
         // it must take its slot in the rejection-attribution FIFO.
@@ -1852,7 +1881,8 @@ class JournalSyncEngine(
                 if (scopeNow == SyncScope.FOR_YOU) store.markForYouStart()
                 val cursor = store.cursor()
                 val helloToken = synchronized(lock) { token.also { attemptToken = it } }
-                val (connection, hello) = abandonableHandshake {
+                val networkAtStart = synchronized(lock) { networkEpoch }
+                val (connection, hello) = abandonableHandshake(networkAtStart, discard = { it.first.close() }) {
                     JournalConnection.establishWithHello(
                         connector = connector, wsUrl = api.wsUrl, token = helloToken, cursor = cursor,
                         archiveSince = archive?.helloArchiveSince(),
@@ -1867,7 +1897,10 @@ class JournalSyncEngine(
                 // setSyncScope takes: a change either lands before (seen
                 // here) or after (it finds this socket and closes it).
                 val scopeMoved = synchronized(lock) {
-                    val moved = _syncScope.value != scopeNow
+                    // Also when the network changed while this socket was
+                    // being set up, however late in the handshake: it was
+                    // opened over a network that is no longer the one in use.
+                    val moved = _syncScope.value != scopeNow || networkEpoch != networkAtStart
                     if (moved) {
                         pathChangeReconnect = true
                     } else {
