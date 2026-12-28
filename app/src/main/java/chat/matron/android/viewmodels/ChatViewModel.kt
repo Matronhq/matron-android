@@ -2056,7 +2056,7 @@ class ChatViewModel(
             return pendingAnswerSummary(
                 answer = pending.choice?.let { mapValuesToLabels(it.split(", "), promptEventID) } ?: pending.text,
                 refusedReason = pending.refusedReason,
-                written = pending.attempts > 0,
+                written = pending.isWritten,
             )
         }
         // Release-resolved queue card: name the action via the card's own

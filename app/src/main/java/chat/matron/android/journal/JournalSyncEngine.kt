@@ -38,6 +38,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
@@ -555,16 +558,47 @@ class JournalSyncEngine(
     /// [networkChanged] (it was opened over a network that is no longer the
     /// default one, so it is dead or about to be).
     fun reconnectNow(networkChanged: Boolean) {
+        var shake: Job? = null
         val conn = synchronized(lock) {
             attempt = 0
-            if (liveConnection != null && networkChanged) {
+            if (!networkChanged) return@synchronized null
+            if (liveConnection != null) {
                 pathChangeReconnect = true
                 liveConnection
             } else {
+                // Still connecting, over the network that just went away:
+                // give that attempt up instead of waiting out its timeout.
+                shake = handshake?.also { pathChangeReconnect = true }
                 null
             }
         }
-        if (conn != null) conn.close() else nudge()
+        when {
+            conn != null -> conn.close()
+            shake != null -> shake?.cancel()
+            else -> nudge()
+        }
+    }
+
+    /// The connect-and-hello in progress, if any. Guarded by `lock`.
+    private var handshake: Job? = null
+
+    /// The network changed under a handshake ([reconnectNow]); the loop
+    /// connects again at once.
+    private class HandshakeAbandoned : Exception("The network changed while connecting.")
+
+    /// Runs the connect-and-hello so that [reconnectNow] can give it up.
+    private suspend fun <T> abandonableHandshake(block: suspend () -> T): T = supervisorScope {
+        val work = async { block() }
+        synchronized(lock) { handshake = work }
+        try {
+            work.await()
+        } catch (e: CancellationException) {
+            // Cancelled from [reconnectNow], not with the loop itself.
+            if (work.isCancelled && currentCoroutineContext().isActive) throw HandshakeAbandoned()
+            throw e
+        } finally {
+            synchronized(lock) { if (handshake === work) handshake = null }
+        }
     }
 
     fun onNetworkAvailable() {
@@ -581,6 +615,17 @@ class JournalSyncEngine(
     suspend fun sendOp(op: ClientOp) {
         val connection = synchronized(lock) { liveConnection } ?: throw JournalSyncError.Offline
         connection.send(op)
+        // An answer sent directly (a queued message's Edit, Save or Cancel)
+        // shares the `prompt_reply` refusal namespace with queued answers:
+        // it takes its place in the order, so a refusal of it is not
+        // charged to a queued answer written before or after.
+        if (op is ClientOp.PromptReply) {
+            synchronized(lock) {
+                val id = "direct:" + java.util.UUID.randomUUID()
+                directPromptReplies[id] = DirectPromptReply(op.convoID, op.targetSeq, op.choice, op.text)
+                promptRepliesThisConnection.add(id)
+            }
+        }
         // Media shares the `op:"send"` wire namespace with outbox flushes, so
         // it must take its slot in the rejection-attribution FIFO.
         if (op is ClientOp.SendMedia) {
@@ -597,6 +642,11 @@ class JournalSyncEngine(
     /// frame (`op:'error', ref:'prompt_reply'`) names only the op, so it
     /// belongs to the oldest write not yet confirmed. Guarded by `lock`.
     private val promptRepliesThisConnection = mutableListOf<String>()
+
+    /// Answers written directly with [sendOp], by their place-holder id in
+    /// [promptRepliesThisConnection]. Guarded by `lock`.
+    private val directPromptReplies = mutableMapOf<String, DirectPromptReply>()
+    private data class DirectPromptReply(val convoID: String, val targetSeq: Long, val choice: String?, val text: String?)
     private val promptFlushMutex = Mutex()
 
     /// Answers a prompt, durably: the answer is stored first and stays
@@ -652,6 +702,10 @@ class JournalSyncEngine(
                     false -> Unit
                 }
             }
+            // The check above waits on the journal. The replay may have
+            // brought this answer's row meanwhile and taken it off the queue
+            // (or the user discarded it): then there is nothing to send.
+            if (promptReplies.entry(entry.id)?.isRefused != false) continue
             // Marked before the write: only a written answer is confirmed
             // by its journal row.
             promptReplies.markAttempt(entry.id)
@@ -662,6 +716,8 @@ class JournalSyncEngine(
                 throw e
             } catch (e: Throwable) {
                 MatronDebug.breadcrumb("prompt answer flush stopped — socket write failed: $e")
+                // Still only on this device: the card goes on saying so.
+                promptReplies.markWriteFailed(entry.id)
                 return@withLock
             }
         }
@@ -706,10 +762,20 @@ class JournalSyncEngine(
     private fun confirmPromptReply(event: JournalEvent) {
         if (event.sender != ownSender || event.type != JournalEventType.PROMPT_REPLY) return
         val target = event.payload.longOrNull("target_seq") ?: return
-        val id = promptReplies.confirm(
-            event.convoID, target, event.payload.stringOrNull("choice"), event.payload.stringOrNull("text"),
-        ) ?: return
-        synchronized(lock) { promptRepliesThisConnection.remove(id) }
+        val choice = event.payload.stringOrNull("choice")
+        val text = event.payload.stringOrNull("text")
+        val id = promptReplies.confirm(event.convoID, target, choice, text)
+        synchronized(lock) {
+            if (id != null) {
+                promptRepliesThisConnection.remove(id)
+            } else {
+                // A directly sent answer's row: its place-holder has done its job.
+                val direct = DirectPromptReply(event.convoID, target, choice, text)
+                val held = promptRepliesThisConnection.firstOrNull { directPromptReplies[it] == direct } ?: return
+                promptRepliesThisConnection.remove(held)
+                directPromptReplies.remove(held)
+            }
+        }
     }
 
     /// The journal refused an answer (a read-only chat, say): sending it
@@ -719,6 +785,8 @@ class JournalSyncEngine(
             val id = synchronized(lock) {
                 if (promptRepliesThisConnection.isEmpty()) null else promptRepliesThisConnection.removeAt(0)
             } ?: return
+            // The refusal is a directly sent answer's: nothing queued to mark.
+            if (synchronized(lock) { directPromptReplies.remove(id) } != null) return
             if (promptReplies.entry(id) == null) continue // confirmed or discarded
             MatronDebug.breadcrumb("server rejected prompt answer $id: $code")
             promptReplies.markRefused(id, detail ?: code)
@@ -1784,11 +1852,13 @@ class JournalSyncEngine(
                 if (scopeNow == SyncScope.FOR_YOU) store.markForYouStart()
                 val cursor = store.cursor()
                 val helloToken = synchronized(lock) { token.also { attemptToken = it } }
-                val (connection, hello) = JournalConnection.establishWithHello(
-                    connector = connector, wsUrl = api.wsUrl, token = helloToken, cursor = cursor,
-                    archiveSince = archive?.helloArchiveSince(),
-                    sync = scopeNow,
-                )
+                val (connection, hello) = abandonableHandshake {
+                    JournalConnection.establishWithHello(
+                        connector = connector, wsUrl = api.wsUrl, token = helloToken, cursor = cursor,
+                        archiveSince = archive?.helloArchiveSince(),
+                        sync = scopeNow,
+                    )
+                }
                 val headSeq = hello.headSeq
                 // The scope changed while this hello was out: the socket was
                 // set up for the old one, and setSyncScope had no socket to
@@ -1837,7 +1907,7 @@ class JournalSyncEngine(
                 }
                 // Prompt answers written to the last socket and not confirmed
                 // are looked at again on this one.
-                synchronized(lock) { promptRepliesThisConnection.clear() }
+                synchronized(lock) { promptRepliesThisConnection.clear(); directPromptReplies.clear() }
                 scope.launch { flushPromptReplies(replayDone = false) }
                 // Fresh socket: everything unconfirmed is eligible to resend
                 // once (idem-dedup'd server-side), including messages queued

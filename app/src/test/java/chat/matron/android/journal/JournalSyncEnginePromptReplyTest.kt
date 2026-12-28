@@ -10,6 +10,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import kotlinx.coroutines.CompletableDeferred
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -164,6 +165,73 @@ class JournalSyncEnginePromptReplyTest {
         engine.endSync()
     }
 
+    /// The journal is being asked about a written answer when the replay
+    /// brings that answer's own row. The (older) page says it is not there;
+    /// the answer is already confirmed and must not go out a second time.
+    @Test
+    fun anAnswerConfirmedWhileTheJournalIsBeingAskedIsNotSentAgain() = runBlocking {
+        val store = seededStore()
+        val first = FakeWebSocketConnection().apply { serve(helloOK(0)) }
+        val second = FakeWebSocketConnection().apply { serve(helloOK(1)) }
+        val asking = CompletableDeferred<Unit>()
+        val answer = CompletableDeferred<Unit>()
+        val pages = ConversationPageSource { _, _, _ -> asking.complete(Unit); answer.await(); emptyList() }
+        val engine = makeEngine(store, FakeConnector(listOf(first, second)), pages = pages)
+        engine.beginSync()
+        engine.waitUntilReady()
+        engine.sendPromptReply("c1", 7, "yes", null)
+        waitUntil { replyOps(first).isNotEmpty() }
+
+        first.closeFromServer()
+        asking.await()
+        second.serve(ownReplyLine(1, target = 7, choice = "yes"))
+        waitUntil { engine.promptReplies.pending().isEmpty() }
+        answer.complete(Unit)
+        delay(150)
+
+        assertTrue("answered once", replyOps(second).isEmpty())
+        engine.endSync()
+    }
+
+    /// A queued message's Edit / Save / Cancel is sent directly, in the
+    /// same refusal namespace. Its refusal is its own, never the queued
+    /// answer's written before it.
+    @Test
+    fun aRefusedDirectAnswerIsNotChargedToAQueuedOne() = runBlocking {
+        val store = seededStore()
+        val socket = FakeWebSocketConnection().apply { serve(helloOK(0)) }
+        val engine = makeEngine(store, FakeConnector(listOf(socket)))
+        engine.beginSync()
+        engine.waitUntilReady()
+        val id = engine.sendPromptReply("c1", 7, "yes", null)
+        waitUntil { replyOps(socket).size == 1 }
+        engine.sendOp(ClientOp.PromptReply("c1", 9, choice = "edit", text = null))
+        // The queued answer's row arrives; then the journal refuses the edit.
+        socket.serve(ownReplyLine(1, target = 7, choice = "yes"))
+        waitUntil { engine.promptReplies.entry(id) == null }
+        val later = engine.sendPromptReply("c1", 11, "no", null)
+        waitUntil { replyOps(socket).size == 3 }
+        socket.serve("""{"kind":"control","op":"error","code":"forbidden","ref":"prompt_reply","detail":"too late to edit"}""")
+        delay(150)
+
+        assertNull("the answer written after the edit is not the one refused", engine.promptReplies.entry(later)?.refusedReason)
+        engine.endSync()
+    }
+
+    @Test
+    fun anAnswerWhoseWriteFailedStillReadsAsWaiting() {
+        val queue = PromptReplyQueue()
+        val entry = queue.add("c1", 7, "yes", null, now = 1)
+        assertFalse(queue.entry(entry.id)!!.isWritten)
+        queue.markAttempt(entry.id)
+        assertTrue("written: reads as answered", queue.entry(entry.id)!!.isWritten)
+        queue.markWriteFailed(entry.id)
+        assertFalse("the write did not go: still waiting", queue.entry(entry.id)!!.isWritten)
+        assertEquals("but it is still checked before any re-send", 1, queue.entry(entry.id)!!.attempts)
+        queue.markAttempt(entry.id)
+        assertTrue(queue.entry(entry.id)!!.isWritten)
+    }
+
     @Test
     fun whenTheJournalCannotBeAskedAWrittenAnswerWaitsRatherThanRiskATwin() = runBlocking {
         val store = seededStore()
@@ -242,6 +310,31 @@ class JournalSyncEnginePromptReplyTest {
 
         waitUntil(timeoutMs = 1_000) { connector.connectCount > before }
         assertTrue("an immediate retry, not the rest of the backoff", connector.connectCount > before)
+        engine.endSync()
+    }
+
+    @Test
+    fun aNetworkChangeDuringTheHandshakeGivesThatAttemptUp() = runBlocking {
+        // The first socket never answers the hello: left alone, the attempt
+        // would sit there until the handshake times out.
+        val stuck = FakeWebSocketConnection()
+        val second = FakeWebSocketConnection().apply { serve(helloOK(0)) }
+        val connector = FakeConnector(listOf(stuck, second))
+        val engine = JournalSyncEngine(
+            api = FakeSnapshotSource(), store = seededStore(), connector = connector, token = "t",
+            ownSender = "user:alice", backoffBaseSeconds = 30.0,
+        )
+        engine.beginSync()
+        waitUntil { stuck.sent.isNotEmpty() }
+
+        engine.reconnectNow(networkChanged = false)
+        delay(100)
+        assertEquals("coming to the front alone leaves a handshake be", 1, connector.connectCount)
+
+        engine.reconnectNow(networkChanged = true)
+        waitUntil(timeoutMs = 2_000) { second.sent.isNotEmpty() }
+        assertEquals(2, connector.connectCount)
+        assertTrue("the abandoned socket is closed", runCatching { stuck.sendText("x") }.isFailure)
         engine.endSync()
     }
 

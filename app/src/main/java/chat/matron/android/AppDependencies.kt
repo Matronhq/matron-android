@@ -372,7 +372,14 @@ class AppDependencies(
     }
 
     /** Answers to prompts, kept until the journal confirms them. */
-    private val promptReplyQueue = PromptReplyQueue(File(context.noBackupFilesDir, "prompt-replies.json"))
+    /// Prompt answers waiting for the journal, one file per account: an
+    /// answer written late by a signed-out session can then never be read
+    /// by the next account's.
+    private fun promptReplyQueue(userID: String): PromptReplyQueue {
+        val name = java.security.MessageDigest.getInstance("SHA-256").digest(userID.toByteArray())
+            .joinToString("") { "%02x".format(it) }.take(32)
+        return PromptReplyQueue(File(File(context.noBackupFilesDir, "prompt-replies"), "$name.json"))
+    }
 
     /**
      * The device has a network again (or a different one): reconnect now
@@ -555,7 +562,7 @@ class AppDependencies(
             archive = ArchiveSync(store = store, writer = api),
             credentialSignals = revocation::handle,
             pages = api,
-            promptReplies = if (live) promptReplyQueue else PromptReplyQueue(),
+            promptReplies = if (live) promptReplyQueue(session.userID) else PromptReplyQueue(),
             // Settings › Sync on this device: per device, not per account.
             syncScope = SyncScope.stored(preferences),
             stats = if (live) syncStats else null,
@@ -1450,6 +1457,9 @@ class AppDependencies(
                 runCatching { core.notifySettings.stop() }
                     .onFailure { MatronDebug.breadcrumb("signOut: notifySettings.stop failed: $it") }
                 core.engine.endSync()
+                // Again now that the engine has stopped: an answer given
+                // while it was winding down must not outlive the sign-out.
+                core.engine.promptReplies.clear()
                 runCatching { core.store.wipe() }
                     .onFailure { MatronDebug.breadcrumb("signOut: store.wipe failed: $it") }
                 // wipe() keeps the item outbox for the same reason it keeps
@@ -1488,7 +1498,7 @@ class AppDependencies(
             }
         }
         // Prompt answers still waiting belong to the account too.
-        promptReplyQueue.clear()
+        for (core in oldCores) core.engine.promptReplies.clear()
         // Unsent replies belong to the account: their text and staged files go.
         unsentReplies.wipeAll()
         // The key belongs to the session: the next one registers a new key,

@@ -25,8 +25,15 @@ data class PendingPromptReply(
     val attempts: Int = 0,
     /// Set when the journal refused it: it is not sent again by itself.
     val refusedReason: String? = null,
+    /// The last write to a connection failed: the answer is still only on
+    /// this device, whatever [attempts] says.
+    val writeFailed: Boolean = false,
 ) {
     val isRefused: Boolean get() = refusedReason != null
+
+    /// Written to a connection and not known to have failed: the card
+    /// reads as answered while the journal's own row is on its way.
+    val isWritten: Boolean get() = attempts > 0 && !writeFailed
 }
 
 /// Answers to prompts, kept on disk from the tap until the journal's own
@@ -54,7 +61,11 @@ class PromptReplyQueue(private val file: File? = null) {
 
     fun entry(id: String): PendingPromptReply? = _entries.value.firstOrNull { it.id == id }
 
-    fun markAttempt(id: String) = update { list -> list.map { if (it.id == id) it.copy(attempts = it.attempts + 1) else it } }
+    fun markAttempt(id: String) =
+        update { list -> list.map { if (it.id == id) it.copy(attempts = it.attempts + 1, writeFailed = false) else it } }
+
+    /// The write that [markAttempt] announced did not go out.
+    fun markWriteFailed(id: String) = update { list -> list.map { if (it.id == id) it.copy(writeFailed = true) else it } }
 
     fun markRefused(id: String, reason: String) =
         update { list -> list.map { if (it.id == id) it.copy(refusedReason = reason) else it } }
