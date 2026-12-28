@@ -13,6 +13,7 @@ import java.io.File
 import java.util.UUID
 import kotlin.time.Duration
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -320,15 +321,21 @@ class ComposerViewModel(
     /// to store them (a full disk) comes back, with every file still staged.
     private suspend fun queueAttachments(attachments: List<StagedAttachment>, caption: String) {
         try {
-            timeline.queueMedia(
-                attachments.map {
-                    QueuedMediaAttachment(
-                        file = it.file, isImage = it.isImage, name = it.filename,
-                        contentType = it.mimeType, batch = it.batchTag,
-                    )
-                },
-                caption.takeIf { it.isNotEmpty() },
-            )
+            // Storing is quick and local, and must not be half-seen: a
+            // caller cancelled mid-way would otherwise be told "not stored"
+            // for a message that is in the queue, and put it back in the box
+            // as well. So it runs to its end; cancellation is felt after.
+            withContext(NonCancellable) {
+                timeline.queueMedia(
+                    attachments.map {
+                        QueuedMediaAttachment(
+                            file = it.file, isImage = it.isImage, name = it.filename,
+                            contentType = it.mimeType, batch = it.batchTag,
+                        )
+                    },
+                    caption.takeIf { it.isNotEmpty() },
+                )
+            }
         } catch (cancel: CancellationException) {
             throw AttachmentSendCancelled(unsent = attachments, captionDelivered = false).apply { initCause(cancel) }
         } catch (error: Throwable) {

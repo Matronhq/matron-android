@@ -8,6 +8,8 @@ import java.nio.file.Files
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
@@ -97,6 +99,29 @@ class ComposerMediaQueueTest {
         assertEquals("audio/mp4", sent.attachments.first().contentType)
         assertEquals("", vm.input)
         assertTrue(vm.stagedAttachments.value.isEmpty())
+    }
+
+    /// The send is called off while the queue is storing the message. The
+    /// message is in the queue, so it must not also come back in the box.
+    @Test
+    fun aSendCancelledWhileItIsBeingStoredIsQueuedOnceAndNotPutBack() = runBlocking {
+        val vm = makeVM()
+        vm.attachFiles(listOf(tempFile("a.jpg")))
+        vm.input = "caption"
+        val gate = CompletableDeferred<Unit>()
+        timeline.gate = gate
+
+        val sending = launch(Dispatchers.Default) { runCatching { vm.send() } }
+        delay(100) // inside the queue's store
+        sending.cancel()
+        gate.complete(Unit)
+        sending.join()
+
+        assertEquals("stored once", 1, timeline.queued.size)
+        assertEquals("caption", timeline.queued.single().caption)
+        assertEquals("not put back beside the queued copy", "", vm.input)
+        assertTrue(vm.stagedAttachments.value.isEmpty())
+        assertFalse(vm.isSending.value)
     }
 
     @Test
