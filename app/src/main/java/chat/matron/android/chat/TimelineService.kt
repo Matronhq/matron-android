@@ -1,5 +1,6 @@
 package chat.matron.android.chat
 
+import chat.matron.android.journal.PendingPromptReply
 import chat.matron.android.models.AttachmentBatchTag
 import chat.matron.android.models.SessionStatusUpdate
 import chat.matron.android.models.SyncConnectionState
@@ -83,6 +84,11 @@ interface TimelineService {
         if (isImage) sendImage(data, filename, mimeType, caption, batch, progress)
         else sendFile(data, filename, mimeType, caption, batch, progress)
     }
+
+    /// This conversation's answers to prompts that the journal has not
+    /// confirmed yet: given offline and waiting to be sent, or refused.
+    /// Default: none (a transport with no answer queue).
+    fun pendingPromptReplies(): Flow<List<PendingPromptReply>> = flowOf(emptyList())
 
     /// Retries a pending/failed own-message (the timeline's tap-to-retry
     /// affordance). [itemID] is the timeline item's id. Implementations
