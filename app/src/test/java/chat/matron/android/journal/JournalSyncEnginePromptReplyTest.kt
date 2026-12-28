@@ -116,6 +116,68 @@ class JournalSyncEnginePromptReplyTest {
         engine.endSync()
     }
 
+    /// One id for the answer's whole life: the queued row's, sent as
+    /// `local_id` on the first write and on the re-send over a new socket.
+    @Test
+    fun everyAttemptCarriesTheAnswersOwnId() = runBlocking {
+        val store = seededStore()
+        val first = FakeWebSocketConnection().apply { serve(helloOK(0)) }
+        val second = FakeWebSocketConnection().apply { serve(helloOK(0)) }
+        val engine = makeEngine(store, FakeConnector(listOf(first, second)))
+        engine.beginSync()
+        engine.waitUntilReady()
+        val id = engine.sendPromptReply("c1", 7, "yes", null)
+        waitUntil { replyOps(first).isNotEmpty() }
+        first.closeFromServer()
+        waitUntil { replyOps(second).isNotEmpty() }
+
+        assertEquals(id, replyOps(first).single().stringOrNull("local_id"))
+        assertEquals("the same id again", id, replyOps(second).single().stringOrNull("local_id"))
+        assertTrue(id.length in 1..128)
+        engine.endSync()
+    }
+
+    @Test
+    fun aRetriedAnswerKeepsItsId() = runBlocking {
+        val store = seededStore()
+        val socket = FakeWebSocketConnection().apply { serve(helloOK(0)) }
+        val engine = makeEngine(store, FakeConnector(listOf(socket)))
+        engine.beginSync()
+        engine.waitUntilReady()
+        val id = engine.sendPromptReply("c1", 7, "yes", null)
+        waitUntil { replyOps(socket).size == 1 }
+        socket.serve("""{"kind":"control","op":"error","code":"forbidden","ref":"prompt_reply","detail":"not now"}""")
+        waitUntil { engine.promptReplies.entry(id)?.isRefused == true }
+
+        engine.retryPromptReply(id)
+        waitUntil { replyOps(socket).size == 2 }
+
+        assertEquals(listOf(id, id), replyOps(socket).map { it.stringOrNull("local_id") })
+        assertEquals("still the one queued answer", listOf(id), engine.promptReplies.pending().map { it.id })
+        engine.endSync()
+    }
+
+    /// A directly sent answer (a queued message's Edit, Save or Cancel) is
+    /// written once and carries an id too.
+    @Test
+    fun aDirectlySentAnswerCarriesAnId() = runBlocking {
+        val store = seededStore()
+        val socket = FakeWebSocketConnection().apply { serve(helloOK(0)) }
+        val engine = makeEngine(store, FakeConnector(listOf(socket)))
+        engine.beginSync()
+        engine.waitUntilReady()
+        engine.sendOp(ClientOp.PromptReply("c1", 9, choice = "edit", text = null))
+        engine.sendOp(ClientOp.PromptReply("c1", 9, choice = "save", text = "new words"))
+        engine.sendOp(ClientOp.PromptReply("c1", 9, choice = "cancel", text = null, localID = "given"))
+
+        val ids = replyOps(socket).map { it.stringOrNull("local_id") }
+        assertEquals(3, ids.size)
+        assertTrue(ids.all { it != null && it.length in 1..128 })
+        assertTrue("each its own", ids.toSet().size == 3)
+        assertEquals("one the caller gave is kept", "given", ids.last())
+        engine.endSync()
+    }
+
     @Test
     fun anAnswerTheReplayBringsBackIsNotSentAgain() = runBlocking {
         val store = seededStore()
