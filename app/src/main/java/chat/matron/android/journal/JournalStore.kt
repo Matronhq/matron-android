@@ -698,6 +698,11 @@ class JournalStore(
             .map { it ?: SessionState.DONE }
             .distinctUntilChanged()
 
+    /// The answers stored for [convoID] after [afterSeq] (a prompt's own
+    /// seq): what a queued answer checks before it is sent again.
+    suspend fun promptRepliesAfter(convoID: String, afterSeq: Long): List<JournalEvent> =
+        eventDao.ofTypeAfter(convoID, JournalEventType.PROMPT_REPLY, afterSeq).map { it.toJournalEvent() }
+
     suspend fun events(convoID: String): List<JournalEvent> =
         eventDao.forConversation(convoID).map { it.toJournalEvent() }
 

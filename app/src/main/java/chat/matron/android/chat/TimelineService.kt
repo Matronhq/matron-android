@@ -1,5 +1,6 @@
 package chat.matron.android.chat
 
+import chat.matron.android.journal.PendingPromptReply
 import chat.matron.android.journal.QueuedMediaAttachment
 import chat.matron.android.models.AttachmentBatchTag
 import chat.matron.android.models.SessionStatusUpdate
@@ -84,6 +85,11 @@ interface TimelineService {
         if (isImage) sendImage(data, filename, mimeType, caption, batch, progress)
         else sendFile(data, filename, mimeType, caption, batch, progress)
     }
+
+    /// This conversation's answers to prompts that the journal has not
+    /// confirmed yet: given offline and waiting to be sent, or refused.
+    /// Default: none (a transport with no answer queue).
+    fun pendingPromptReplies(): Flow<List<PendingPromptReply>> = flowOf(emptyList())
 
     /// Whether [queueMedia] is available: attachments are then kept on the
     /// device and sent when there is a connection, instead of being uploaded

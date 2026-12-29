@@ -951,6 +951,7 @@ private fun TimelineRowView(
     // collecting the memo is what recomposes the sibling queue cards' buttons
     // (apple #162; Bugbot #48).
     val releaseResolvedAnswers by chatVM.releaseResolvedAnswers.collectAsStateWithLifecycle()
+    val pendingPromptReplies by chatVM.pendingPromptReplies.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     // Memoised in the VM's derived-recompute pass (apple #141) — reading the
     // flag here is a plain state read, never an O(N) timeline scan per row.
@@ -983,7 +984,7 @@ private fun TimelineRowView(
                     // Read through the view model; releaseResolvedAnswers above
                     // is what makes these recompose when a release lands.
                     isPromptAnswered = { id -> releaseResolvedAnswers.let { chatVM.isPromptAnswered(id) } },
-                    answerSummary = { id -> releaseResolvedAnswers.let { chatVM.answerSummary(id) } },
+                    answerSummary = { id -> releaseResolvedAnswers.let { pendingPromptReplies.let { chatVM.answerSummary(id) } } },
                     agentChatState = { id ->
                         // Both local answers and decisions from journal history
                         // must redraw the existing request row.

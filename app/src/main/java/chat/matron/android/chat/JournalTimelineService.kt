@@ -14,6 +14,7 @@ import chat.matron.android.journal.db.MediaOutboxEntity
 import chat.matron.android.journal.db.OutboxEntity
 import chat.matron.android.journal.QueuedMediaAttachment
 import chat.matron.android.journal.MediaKind
+import chat.matron.android.journal.PendingPromptReply
 import chat.matron.android.journal.previewText
 import chat.matron.android.journal.ToolStreamUpdate
 import chat.matron.android.journal.stringOrNull
@@ -633,7 +634,8 @@ class JournalTimelineService(
     override suspend fun sendText(body: String, inReplyTo: String?) {
         val target = inReplyTo?.toLongOrNull()
         if (target != null) {
-            engine.sendOp(ClientOp.PromptReply(convoID, target, choice = null, text = body))
+            // Kept until the journal confirms it: offline is not an error.
+            engine.sendPromptReply(convoID, target, choice = null, text = body)
             return
         }
         // Durable queue-and-flush: the outbox row IS the local echo (it
@@ -698,9 +700,7 @@ class JournalTimelineService(
         // A prompt's timeline id is its journal seq; anything non-numeric must
         // fail loudly rather than send target_seq 0.
         val targetSeq = inReplyTo.toLongOrNull() ?: throw JournalChatError.InvalidPromptReference(inReplyTo)
-        engine.sendOp(
-            ClientOp.PromptReply(convoID, targetSeq, choice = selectedValues.joinToString(", "), text = null)
-        )
+        engine.sendPromptReply(convoID, targetSeq, choice = selectedValues.joinToString(", "), text = null)
     }
 
     override suspend fun sendQueuedEdit(choice: String, text: String?, inReplyTo: String) {
@@ -812,6 +812,9 @@ class JournalTimelineService(
 
     override fun isFetchingLatest(): Flow<Boolean> =
         engine.fetchingConversations.map { convoID in it }.distinctUntilChanged()
+
+    override fun pendingPromptReplies(): Flow<List<PendingPromptReply>> =
+        engine.promptReplies.entries.map { all -> all.filter { it.convoID == convoID } }.distinctUntilChanged()
 
     override fun sessionStatus(): Flow<SessionStatusUpdate> = engine.sessionStatus(convoID)
 

@@ -15,6 +15,8 @@ import chat.matron.android.chat.MediaService
 import chat.matron.android.chat.TimelineService
 import chat.matron.android.journal.AgentSpawnAnswering
 import chat.matron.android.journal.OutboxSessionStopper
+import chat.matron.android.journal.PromptReplyQueue
+import chat.matron.android.sync.NetworkMonitor
 import chat.matron.android.journal.SessionStopping
 import chat.matron.android.journal.ItemsProviding
 import chat.matron.android.journal.TrackerLinkTitles
@@ -381,6 +383,25 @@ class AppDependencies(
         runCatching { File(context.cacheDir, "attachments").deleteRecursively() }
     }
 
+    /** Answers to prompts, kept until the journal confirms them. */
+    /// Prompt answers waiting for the journal, one file per account: an
+    /// answer written late by a signed-out session can then never be read
+    /// by the next account's.
+    private fun promptReplyQueue(userID: String): PromptReplyQueue {
+        val name = java.security.MessageDigest.getInstance("SHA-256").digest(userID.toByteArray())
+            .joinToString("") { "%02x".format(it) }.take(32)
+        return PromptReplyQueue(File(File(context.noBackupFilesDir, "prompt-replies"), "$name.json"))
+    }
+
+    /**
+     * The device has a network again (or a different one): reconnect now
+     * rather than after the rest of a backoff. Live stacks only.
+     */
+    private fun networkBecameAvailable(changed: Boolean) {
+        if (signingOut) return
+        synchronized(this) { cores.values.toList() }.forEach { it.engine.reconnectNow(networkChanged = changed) }
+    }
+
     /** Null when the encrypted store cannot be opened: push then registers without a key. */
     private val pushKeyStore: PushKeyStore? by lazy {
         runCatching { pushKeyStoreFactory(context) }
@@ -557,6 +578,7 @@ class AppDependencies(
             archive = ArchiveSync(store = store, writer = api),
             credentialSignals = revocation::handle,
             pages = api,
+            promptReplies = if (live) promptReplyQueue(session.userID) else PromptReplyQueue(),
             // Settings › Sync on this device: per device, not per account.
             syncScope = SyncScope.stored(preferences),
             stats = if (live) syncStats else null,
@@ -809,6 +831,8 @@ class AppDependencies(
         synchronized(this) { cores.values.toList() }.forEach {
             it.itemsSync.refreshOnForeground()
             it.engine.appCameToFront()
+            // Do not sit out a reconnect backoff with the app on screen.
+            it.engine.reconnectNow(networkChanged = false)
         }
     }
 
@@ -885,6 +909,10 @@ class AppDependencies(
             // immediately. The cap bounds the whole wait, not each yield.
             withTimeoutOrNull(15_000) {
                 engine.stateStream.first { it is SyncConnectionState.Running }
+            }
+            // An answer to a prompt given offline: a moment to leave.
+            withTimeoutOrNull(5_000) {
+                while (engine.hasPendingPromptReplies()) delay(250)
             }
             withTimeoutOrNull(10_000) {
                 while (engine.hasPendingOutbox()) delay(500)
@@ -1470,6 +1498,9 @@ class AppDependencies(
                 runCatching { core.notifySettings.stop() }
                     .onFailure { MatronDebug.breadcrumb("signOut: notifySettings.stop failed: $it") }
                 core.engine.endSync()
+                // Again now that the engine has stopped: an answer given
+                // while it was winding down must not outlive the sign-out.
+                core.engine.promptReplies.clear()
                 runCatching { core.store.wipe() }
                     .onFailure { MatronDebug.breadcrumb("signOut: store.wipe failed: $it") }
                 // wipe() keeps the item outbox for the same reason it keeps
@@ -1507,6 +1538,8 @@ class AppDependencies(
                 CoordinatorSetting.clear(userID, preferences)
             }
         }
+        // Prompt answers still waiting belong to the account too.
+        for (core in oldCores) core.engine.promptReplies.clear()
         // Unsent replies belong to the account: their text and staged files go.
         unsentReplies.wipeAll()
         // So do attachments still waiting to be sent.
@@ -1619,5 +1652,15 @@ class AppDependencies(
 
         /** How many distinct rooms the timeline cache holds before LRU eviction. */
         const val timelineCacheLimit = 16
+    }
+
+    /** Tells the sync engines when the device's network comes back or changes. */
+    private val networkMonitor = NetworkMonitor(context) { changed -> networkBecameAvailable(changed) }
+
+    // Last, once everything above exists: the system reports the current
+    // network from another thread as soon as the monitor is registered.
+    init {
+        runCatching { networkMonitor.start() }
+            .onFailure { MatronDebug.breadcrumb("network monitor unavailable: ${it.javaClass.simpleName}") }
     }
 }
