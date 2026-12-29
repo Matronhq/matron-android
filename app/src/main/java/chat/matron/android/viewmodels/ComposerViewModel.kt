@@ -117,24 +117,27 @@ class ComposerViewModel(
     private var folderSuggestionsSuppressedFor: String? = null
 
     init {
-        unsentReplies?.reply(unsentPlace)?.let { saved ->
+        unsentReplies?.let { store ->
+            // A message an earlier run was handing to the send queue when the
+            // app stopped goes back in the box. One the queue had taken isn't
+            // among these: its files had moved into the queue.
+            val stranded = store.strandedSends(unsentPlace).entries.sortedByDescending { it.value.startedAt }
+            val saved = stranded.fold(store.reply(unsentPlace)) { box, send -> UnsentReplyStore.merge(send.value.reply, box) }
             restoringUnsent = true
             input = saved.text
             tray = saved.attachments
             restoringUnsent = false
+            if (stranded.isNotEmpty()) {
+                persistUnsent()
+                stranded.forEach { store.dropStranded(unsentPlace, it.key, unsentEpoch) }
+            }
         }
     }
-
-    /// The message being handed to the send queue. Until the queue has it,
-    /// the saved reply keeps it (ahead of anything typed since), so stopping
-    /// the app in between loses neither the words nor the files.
-    private var beingQueued: UnsentReply? = null
 
     private fun persistUnsent() {
         val store = unsentReplies ?: return
         if (restoringUnsent) return
-        val box = UnsentReply(input, _stagedAttachments.value)
-        store.save(unsentPlace, beingQueued?.let { UnsentReplyStore.merge(it, box) } ?: box, unsentEpoch)
+        store.save(unsentPlace, UnsentReply(input, _stagedAttachments.value), unsentEpoch)
     }
 
     /// Whether [send] would do anything — an attachment alone is a valid message.
@@ -260,12 +263,16 @@ class ComposerViewModel(
         val trimmed = input.trim()
         val attachments = listOfNotNull(leading) + _stagedAttachments.value
         _isSending.value = true
+        // Recorded apart from the box until the queue has the message or it is
+        // back in the box, so stopping the app in between loses neither the
+        // words nor the files, and never offers a queued message again.
+        val queueing = if (attachments.isNotEmpty() && timeline.queuesMedia) UUID.randomUUID().toString() else null
+        queueing?.let { unsentReplies?.beginSend(unsentPlace, it, UnsentReply(input, attachments), unsentEpoch) }
         try {
             // Clear in the SAME tick as the tap, before the round-trip — a late
             // clear leaves a window where a focused field writes its cached value
             // back over it (the message sent, but the text stayed in the field).
             val pending = input
-            if (attachments.isNotEmpty() && timeline.queuesMedia) beingQueued = UnsentReply(pending, attachments)
             input = ""
             tray = emptyList()
             folderSuggestionsSuppressedFor = null
@@ -305,12 +312,8 @@ class ComposerViewModel(
                 restoreInput(pending)
             }
         } finally {
-            if (beingQueued != null) {
-                // Queued, or put back in the box above: either way the saved
-                // reply is now just what the box holds.
-                beingQueued = null
-                persistUnsent()
-            }
+            // Queued, or put back in the box above.
+            queueing?.let { unsentReplies?.endSend(unsentPlace, it, unsentEpoch) }
             _isSending.value = false
         }
     }
