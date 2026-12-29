@@ -325,6 +325,31 @@ class SearchViewModelTest {
         assertEquals(merged, vm.numberHit)
     }
 
+    /// Two lookups for one number can end out of order: the older one failing
+    /// late must not take away the hit the newer one found.
+    @Test
+    fun aLateFailedLookupKeepsTheHitANewerOneFound() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        var asks = 0
+        val vm = SearchViewModel(search = null, allChats = emptyList()) { num ->
+            asks += 1
+            if (asks == 1) {
+                gate.await()
+                throw IllegalStateException("offline")
+            }
+            itemHit(num)
+        }
+        vm.query = "412"
+        val older = launch { vm.search() }
+        yield()
+        vm.search()
+        assertEquals(itemHit(412), vm.numberHit)
+        gate.complete(Unit)
+        older.join()
+        assertEquals(2, asks)
+        assertEquals(itemHit(412), vm.numberHit)
+    }
+
     /// The hit answers the number it was asked for, not the number it carries.
     @Test
     fun aMergedNumbersHitLeavesWhenItsOwnNumberIsTyped() = runBlocking {

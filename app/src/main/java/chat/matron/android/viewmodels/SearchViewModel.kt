@@ -265,7 +265,7 @@ class SearchViewModel(
             throw cancel
         } catch (e: Exception) {
             MatronDebug.breadcrumb("SearchViewModel: number lookup failed: $e")
-            null
+            return // A hit already found for this number stays.
         }
         if (query.trim() == askedFor) _numberResult.value = hit?.let { NumberResult(num, it) }
     }
