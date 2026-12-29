@@ -160,12 +160,34 @@ class PushMessageHandlerTest {
 
     @Test
     fun anItemAskedAgainMeanwhileKeepsItsNewNotification() {
+        lateinit var h: PushMessageHandler
+        h = badgeHandler { h.item("it_1", 2); false }
+        h.item("it_1", 1)
+        h.badge(1)
+        assertEquals("item:it_1", posted().single().tag)
+    }
+
+    @Test
+    fun aNewNumberMeanwhileDoesNotKeepASettledItem() {
+        val h = badgeHandler { PushNotifier(context).updateNumber(7); false }
+        h.item("it_1", 1)
+        h.badge(1)
+        assertEquals(emptyList<Any>(), posted())
+    }
+
+    @Test
+    fun aNumberDoesNotBringBackANotificationTheSystemStillLists() {
         val notifier = PushNotifier(context)
         badgeHandler { null }.item("it_1", 1)
-        val shown = notifier.shownItems().single()
-        notifier.cancelItem(shown.copy(postTime = shown.postTime - 1))
-        assertEquals(1, posted().size)
-        notifier.cancelItem(shown)
+        val stale = posted().single().notification
+        notifier.cancel("item:it_1")
+        // The system has not caught up: it lists the cancelled one again.
+        system.notify("item:it_1", PushNotifier.NOTIFICATION_ID, stale)
+        notifier.updateNumber(7)
+        assertEquals(1, posted().single().notification.number)
+        assertEquals(emptyList<Any>(), notifier.shownItems())
+        // Taking it away still works.
+        notifier.cancelAll()
         assertEquals(emptyList<Any>(), posted())
     }
 
