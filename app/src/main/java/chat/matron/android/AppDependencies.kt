@@ -593,12 +593,12 @@ class AppDependencies(
                 runCatching { chat.matron.android.sync.OutboxCatchUpWorker.flushWhenOnline(context) }
             }
         }
-        // Files a crash left in the queue's folder with no row. One it stopped
-        // while moving in goes back to the reply it came from, and that has to
-        // happen before a composer reads its saved reply, so then (only then)
-        // it is waited for.
+        // Files a crash left in the queue's folder. One it stopped while
+        // handing over has to be settled before a composer reads its saved
+        // reply, or it would offer a queued message again, so then (only
+        // then) this is waited for.
         val mediaSweepJob = if (live) appScope.launch { runCatching { engine.sweepMediaOutboxFiles() } } else null
-        if (live && mediaOutboxFiles.hasUnsettledMoves) runBlocking { mediaSweepJob?.join() }
+        if (live && mediaOutboxFiles.hasUnsettledHandovers) runBlocking { mediaSweepJob?.join() }
         val maintenance = JournalMaintenance(
             store = store,
             search = search,
