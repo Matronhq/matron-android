@@ -1099,6 +1099,46 @@ class JournalSyncEngineTest {
     }
 
     @Test
+    fun snapshotRequiredKeepsTheMirrorWhenTheNewSnapshotCannotBeFetched() = runBlocking {
+        val snapshot = FakeSnapshotSource()
+        snapshot.response = SnapshotResponse(listOf(ConvoSummaryDTO("c9", "fresh", "running", 400, "s", 0)), 400)
+        snapshot.failure = java.io.IOException("no connection")
+        val store = JournalStore(MatronDatabase.inMemory(context), ownSender = "user:alice")
+        store.applyColdSnapshot(listOf(ConvoSummaryDTO("c1", "", "running", 0, "", 0)), headSeq = 0)
+        for (seq in 1L..5L) {
+            store.applyJournal(JournalEvent(seq, "c1", java.time.Instant.now(), "agent:a", "text",
+                parseJsonObjectOrNull("""{"body":"m$seq"}""")!!))
+        }
+
+        val socket1 = FakeWebSocketConnection()
+        socket1.serve(helloOK(500)); socket1.serve("""{"kind":"control","op":"snapshot_required"}""")
+        val socket2 = FakeWebSocketConnection()
+        socket2.serve(helloOK(500))
+        val socket3 = FakeWebSocketConnection()
+        socket3.serve(helloOK(400))
+        val connector = FakeConnector(listOf(socket1, socket2, socket3))
+        val engine = makeEngine(store, connector, snapshot, backoffBaseSeconds = 0.001)
+        engine.beginSync()
+
+        // The snapshot fails: nothing is removed and the next connect still
+        // offers the old cursor.
+        waitUntil(timeoutMs = 5000) { socket2.sent.isNotEmpty() }
+        assertEquals(5L, store.cursor())
+        assertEquals(5, store.events("c1").size)
+        assertTrue(store.conversations().any { it.id == "c1" })
+        assertEquals(5L, parseJsonObjectOrNull(socket2.sent.first())!!.longOrNull("cursor"))
+
+        // Once it can be fetched the old copy is swapped for it.
+        snapshot.failure = null
+        socket2.serve("""{"kind":"control","op":"snapshot_required"}""")
+        waitUntil(timeoutMs = 5000) { store.cursor() == 400L }
+        assertEquals(400L, store.cursor())
+        assertTrue(store.events("c1").isEmpty())
+        assertEquals(listOf("c9"), store.conversations().map { it.id })
+        engine.endSync()
+    }
+
+    @Test
     fun snapshotRequiredWipesMirrorAndColdStarts() = runBlocking {
         val snapshot = FakeSnapshotSource()
         snapshot.response = SnapshotResponse(listOf(ConvoSummaryDTO("c9", "fresh", "running", 400, "s", 0)), 400)

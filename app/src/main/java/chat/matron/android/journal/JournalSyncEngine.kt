@@ -2302,11 +2302,11 @@ class JournalSyncEngine(
                 // takes effect; a failed wipe leaves the marker to retry.
                 if (scopeNow == SyncScope.EVERYTHING && store.forYouSince() != null) {
                     MatronDebug.breadcrumb("sync scope back to everything — rebuilding the local mirror")
-                    resetMirror()
-                    // Connecting on a half-wiped mirror would skip the
-                    // snapshot and leave the gaps for good: back off and try
-                    // the wipe again.
-                    if (store.forYouSince() != null) throw MirrorResetFailed()
+                    // Fetches the new snapshot first and only then replaces
+                    // the old mirror. With no connection this throws with
+                    // nothing wiped: what is on the phone stays readable, and
+                    // the loop backs off and tries again when it can.
+                    rebuildMirror()
                 }
                 coldStartIfNeeded()
                 // Every conversation is complete up to here. Idempotent, and
@@ -2706,8 +2706,11 @@ class JournalSyncEngine(
                 // the wipe), bump the epoch to fence it, drop the status replay
                 // cache, then wipe the mirror. Force the reconnect
                 // deterministically by exiting the frame loop.
-                MatronDebug.breadcrumb("snapshot_required: replay gap too large — wiping local mirror")
-                resetMirror()
+                MatronDebug.breadcrumb("snapshot_required: replay gap too large — rebuilding local mirror")
+                // The new snapshot is fetched before anything is removed. If
+                // it cannot be, this throws and the old mirror stays; the
+                // next connect is told `snapshot_required` again.
+                rebuildMirror()
                 throw SnapshotRequiredExit()
             }
             is ServerFrame.DeviceMeta -> {
@@ -2742,31 +2745,43 @@ class JournalSyncEngine(
         return appliedSinceAck
     }
 
-    /// Wipes the mirror for a fresh bootstrap (`snapshot_required`, or the
-    /// switch back to [SyncScope.EVERYTHING]). Cancels any in-flight
-    /// refreshSummaries() first (its response is stale relative to the
-    /// wipe), bumps the epoch to fence it and drops the status replay cache.
-    /// The next connect's [coldStartIfNeeded] refills the store.
-    private suspend fun resetMirror() {
+    /// Replaces the mirror with a fresh snapshot (`snapshot_required`, or the
+    /// switch back to [SyncScope.EVERYTHING]). The snapshot is fetched FIRST:
+    /// if that fails (no connection) this throws with the mirror untouched,
+    /// so the conversations already on the phone stay readable. Only with
+    /// the snapshot in hand is the old mirror swapped for it, in one
+    /// transaction. Cancels any in-flight refreshSummaries() (its response
+    /// is stale relative to the swap), bumps the epoch to fence it and drops
+    /// the status replay cache.
+    private suspend fun rebuildMirror() {
+        val settings = synchronized(lock) { settingsEpoch }
+        // Fenced before the fetch as well as after it: a summaries refresh
+        // already in flight must not pass its epoch check while the snapshot
+        // is on its way and then write old rows over the new mirror.
+        synchronized(lock) {
+            refreshJob?.cancel()
+            storeEpoch += 1
+        }
+        val snapshot = api.snapshot()
         synchronized(lock) {
             refreshJob?.cancel()
             storeEpoch += 1
             lastSessionStatus.clear()
             // The rows those verdicts waited on are about to go; a re-fetched
-            // convo arrives via the cold snapshot, not as a live birth.
+            // convo arrives via the snapshot, not as a live birth.
             pendingAutoOpen.clear()
             caughtUpViewed.clear()
             settlingViewed.clear()
         }
-        runCatching { store.wipe() }
-            .onFailure { MatronDebug.breadcrumb("mirror reset: store.wipe failed: $it") }
+        store.replaceWithSnapshot(snapshot.conversations, snapshot.seq, snapshot.agents)
+        publishSnapshotSettings(snapshot, settings)
+        // As after a cold start: events between the old cursor and the
+        // snapshot head were never indexed live.
+        search?.let { runCatching { it.resetBackfill() } }
     }
 
     /// The scope changed while a hello was out; the loop connects again.
     private class ScopeChangedDuringHandshake : Exception("The sync scope changed while connecting.")
-
-    /// The switch back to [SyncScope.EVERYTHING] could not wipe the mirror.
-    private class MirrorResetFailed : Exception("The local copy could not be reset.")
 
     private suspend fun coldStartIfNeeded() {
         val emptyConvos = runCatching { store.conversations().isEmpty() }.getOrDefault(true)

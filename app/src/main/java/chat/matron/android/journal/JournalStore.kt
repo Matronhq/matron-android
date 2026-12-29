@@ -948,27 +948,48 @@ class JournalStore(
     /// mirror wipe must not eat the user's unsent messages. Sign-out calls
     /// [wipeOutbox] separately.
     suspend fun wipe() {
+        db.withTransaction { wipeInTransaction() }
+        historyConfirmedSeqs.clear()
+    }
+
+    /// Replaces the whole mirror with a fresh snapshot in ONE transaction:
+    /// what [wipe] clears goes and the snapshot's conversations, cursor and
+    /// agent roster come in together, so a reader never sees an empty
+    /// mirror, and a failure part-way leaves the old one exactly as it was.
+    /// The caller fetches the snapshot first; with no snapshot there is
+    /// nothing to call this with, and the old data stays. Like [wipe], the
+    /// outboxes are kept.
+    suspend fun replaceWithSnapshot(convos: List<ConvoSummaryDTO>, headSeq: Long, agents: List<AgentDTO>?) {
         db.withTransaction {
-            historyConfirmedSeqs.clear()
-            eventDao.deleteAll()
-            conversationDao.deleteAll()
-            metaDao.deleteAll()
-            summaryEntryDao.deleteAll()
-            // The roster goes too: a `snapshot_required` re-snapshot refills it
-            // in the same pass, and a server that predates `agents` must not
-            // keep stale box names holding chips (and the ≥2-boxes gate) open
-            // against an otherwise-empty mirror (Bugbot, #38).
-            agentDao.deleteAll()
-            // The tracker cache goes with the mirror (the next refresh is a
-            // full fetch — `meta` above took the per-scope watermarks with
-            // it), but `item_outbox` stays: a replay-gap wipe must not eat a
-            // reply written offline any more than a queued text message.
-            itemCommentDao.deleteAll()
-            itemDao.deleteAll()
-            // Mission cache — same rule as the tracker cache above; one
-            // bootstrap later, `GET /missions` refills it.
-            wipeMissionTables()
+            wipeInTransaction()
+            for (c in convos) upsertSummary(c, resetLocalState = true)
+            metaDao.upsert(MetaEntity(CURSOR_KEY, headSeq.toString()))
+            replaceAgents(agents)
         }
+        // Only once the swap has committed: after a rollback the old events
+        // are still there, and so must be what is known about them.
+        historyConfirmedSeqs.clear()
+    }
+
+    private suspend fun wipeInTransaction() {
+        eventDao.deleteAll()
+        conversationDao.deleteAll()
+        metaDao.deleteAll()
+        summaryEntryDao.deleteAll()
+        // The roster goes too: a `snapshot_required` re-snapshot refills it
+        // in the same pass, and a server that predates `agents` must not
+        // keep stale box names holding chips (and the ≥2-boxes gate) open
+        // against an otherwise-empty mirror (Bugbot, #38).
+        agentDao.deleteAll()
+        // The tracker cache goes with the mirror (the next refresh is a
+        // full fetch — `meta` above took the per-scope watermarks with
+        // it), but `item_outbox` stays: a replay-gap wipe must not eat a
+        // reply written offline any more than a queued text message.
+        itemCommentDao.deleteAll()
+        itemDao.deleteAll()
+        // Mission cache — same rule as the tracker cache above; one
+        // bootstrap later, `GET /missions` refills it.
+        wipeMissionTables()
     }
 
     // MARK: Outbox
