@@ -118,6 +118,20 @@ class ItemsApiTest {
         assertNull(tap["selected"]); assertEquals("Merge", tap.stringOrNull("action"))
     }
 
+    /// The journal answers a consent tap with the item and no comment.
+    @Test
+    fun aTapSentNowTakesAnAnswerWithNoComment() = runBlocking {
+        server.enqueue(json(200, """{"item":$itemJSON}"""))
+        val result = api().tapItemNow("it_1", "Approve", "k6")
+        assertEquals("it_1", result.item.id)
+        assertNull(result.comment)
+        val request = server.takeRequest()
+        assertEquals("k6", request.getHeader("Idempotency-Key"))
+        val tap = parseJsonObjectOrNull(request.body.readUtf8())!!
+        assertEquals("Approve", tap.stringOrNull("action")); assertEquals("Approve", tap.stringOrNull("body"))
+        assertNull(tap["reply_to"]); assertNull(tap["approval"])
+    }
+
     @Test
     fun commentItemSendsTheReplyAnEditReplaces() = runBlocking {
         server.enqueue(json(201, """{"item":$itemJSON,"comment":$commentJSON}"""))

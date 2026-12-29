@@ -407,11 +407,12 @@ class ItemsPanelViewModel(
 
     /// For you's one-tap answer to a consent request (a chat, join, spawn or
     /// file transfer waiting on the user): the same item-action tap the
-    /// detail screen makes, queued through the outbox, which the journal
+    /// detail screen makes, sent at once and never queued, which the journal
     /// answers exactly as the request card and closes the item. The row
-    /// leaves the list at once. Returns whether the tap was queued: `false`
+    /// leaves the list at once. Returns whether the answer was sent: `false`
     /// for a label the row does not offer, a request already being answered,
-    /// or a failed outbox write (the row then comes back with an error).
+    /// or an answer that did not go (no connection, or the journal refused
+    /// it): the row then comes back with an error.
     suspend fun answerConsent(item: TrackerItem, label: String): Boolean {
         if (label !in item.rowConsentAnswers || item.id in answerPending || item.id in answerQueued) return false
         val localID = UUID.randomUUID().toString()
@@ -453,13 +454,26 @@ class ItemsPanelViewModel(
             (outcome as? StepUpTap.Outcome.Failed)?.let { _error.value = it.message }
             return false
         }
-        val inserted = sync.enqueueComment(item.id, localID, label, emptyList(), action = label, replyTo = null)
-        if (!inserted) {
+        // Sent now or not at all: the answer to a consent request is never
+        // left on disk to go out later, when the request may have changed
+        // or gone. With no connection the row comes back and says so.
+        return try {
+            sync.sendTapNow(item.id, localID, label)
+            // Answered: the row stays hidden until the list itself drops it.
+            true
+        } catch (cancel: CancellationException) {
+            // Only the wait was called off (the screen closed): the request
+            // goes on. The row comes back; a tap on it while that answer is
+            // still on its way is refused, never sent as a second answer.
             answerPending = answerPending - item.id
             publishAwaitingYou()
-            _error.value = "Couldn't send your answer — try again."
+            throw cancel
+        } catch (error: Throwable) {
+            answerPending = answerPending - item.id
+            publishAwaitingYou()
+            _error.value = ItemsSync.consentTapFailure(error)
+            false
         }
-        return inserted
     }
 
     /// A row answer the journal refused: the row comes back (unless the
