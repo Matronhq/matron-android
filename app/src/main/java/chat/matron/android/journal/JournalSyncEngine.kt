@@ -1005,14 +1005,44 @@ class JournalSyncEngine(
                 return
             }
             flushingOutbox = true
+            flushRequestedWhileBusy = false
+            flushRetryJob?.cancel()
+            flushRetryJob = null
         }
+        var released = false
         try {
-            do {
-                synchronized(lock) { flushRequestedWhileBusy = false }
+            while (!released) {
                 drainOutbox()
-            } while (synchronized(lock) { flushRequestedWhileBusy })
+                // Asked and let go in one step: a request that comes between
+                // the two would be noted for a flush that is already over.
+                synchronized(lock) {
+                    if (flushRequestedWhileBusy) {
+                        flushRequestedWhileBusy = false
+                    } else {
+                        flushingOutbox = false
+                        released = true
+                    }
+                }
+            }
         } finally {
-            synchronized(lock) { flushingOutbox = false }
+            if (!released) synchronized(lock) { flushingOutbox = false }
+        }
+    }
+
+    private var flushRetryJob: Job? = null
+
+    /// One more flush, shortly: the queue could not be read, and nothing else
+    /// is coming to ask for it.
+    private fun scheduleFlushRetry() {
+        synchronized(lock) {
+            if (flushRetryJob != null) return
+            flushRetryJob = scope.launch {
+                delay(mediaUploadRetryBase)
+                // Not this job any more once it runs: the flush cancels the
+                // pending retry, and must not cancel itself.
+                synchronized(lock) { flushRetryJob = null }
+                flushOutbox()
+            }
         }
     }
 
@@ -1109,9 +1139,13 @@ class JournalSyncEngine(
     private suspend fun nextQueuedSend(): QueuedSend? {
         // A queue that cannot be read is not an empty one: with only half
         // the picture a later message could go out ahead of an earlier one.
-        // Nothing is sent this pass; the next flush reads again.
-        val texts = runCatching { store.outboxPending() }.getOrNull() ?: return null
-        val media = runCatching { store.mediaOutboxPending() }.getOrNull() ?: return null
+        // Nothing is sent this pass; a flush soon after reads again.
+        val texts = runCatching { store.outboxPending() }.getOrNull()
+        val media = runCatching { store.mediaOutboxPending() }.getOrNull()
+        if (texts == null || media == null) {
+            scheduleFlushRetry()
+            return null
+        }
         val sent = synchronized(lock) { sentOnThisConnection.toSet() }
         var t = 0
         var m = 0
@@ -1186,17 +1220,18 @@ class JournalSyncEngine(
         val freshBatchID = if (untagged > 1) UUID.randomUUID().toString() else null
         var freshIndex = 0
         val rows = mutableListOf<MediaOutboxEntity>()
-        val moved = mutableListOf<Pair<String, File>>()
+        val moved = mutableListOf<String>()
         // Moving the files in and writing their rows is one step that a
         // cancelled caller cannot split: either every file is back where it
-        // was, or the rows are stored and name them.
+        // was, or the rows are stored and name them. The app being stopped
+        // can split it: [sweepMediaOutboxFiles] then puts the files back.
         mediaQueueMutex.withLock { withContext(NonCancellable) {
             var stored = false
             try {
                 attachments.forEachIndexed { position, attachment ->
                     val localID = UUID.randomUUID().toString()
                     val name = files.adopt(attachment.file, localID)
-                    moved += name to attachment.file
+                    moved += name
                     var batch = attachment.batch
                     if (batch == null && freshBatchID != null) {
                         freshIndex += 1
@@ -1214,9 +1249,10 @@ class JournalSyncEngine(
                 }
                 store.mediaOutboxInsert(rows)
                 stored = true
+                files.settle(moved)
             } catch (e: Throwable) {
                 // Never once the rows are stored: they name these files.
-                if (!stored) moved.forEach { (name, from) -> runCatching { files.putBack(name, from) } }
+                if (!stored) moved.forEach { runCatching { files.putBack(it) } }
                 throw e
             }
         } }
@@ -1228,13 +1264,14 @@ class JournalSyncEngine(
         return rows.map { it.localID }
     }
 
-    /// Deletes queued files no row names (left by a crash between moving a
-    /// file in and writing its row). Safe at any time.
+    /// Settles what a crash left in the queue's folder: a file moved in
+    /// whose row was never written goes back where it came from, and one no
+    /// row names is deleted. Safe at any time.
     suspend fun sweepMediaOutboxFiles() {
         val files = store.mediaOutboxFiles ?: return
         mediaQueueMutex.withLock {
             val kept = runCatching { store.mediaOutboxFileNames() }.getOrNull() ?: return
-            files.removeAllExcept(kept)
+            files.settleAll(kept)
         }
     }
 
@@ -1249,22 +1286,36 @@ class JournalSyncEngine(
                 return
             }
             uploadingMedia = true
+            mediaUploadRequestedWhileBusy = false
             mediaUploadRetryJob?.cancel()
             mediaUploadRetryJob = null
         }
+        var released = false
         try {
-            do {
-                synchronized(lock) { mediaUploadRequestedWhileBusy = false }
+            while (!released) {
                 uploadQueuedMediaPass()
-            } while (synchronized(lock) { mediaUploadRequestedWhileBusy })
+                // In one step, as in [flushOutbox].
+                synchronized(lock) {
+                    if (mediaUploadRequestedWhileBusy) {
+                        mediaUploadRequestedWhileBusy = false
+                    } else {
+                        uploadingMedia = false
+                        released = true
+                    }
+                }
+            }
         } finally {
-            synchronized(lock) { uploadingMedia = false }
+            if (!released) synchronized(lock) { uploadingMedia = false }
         }
     }
 
+    /// One upload at a time. One that doesn't get through holds back only its
+    /// own conversation: the pass goes on to the others, and comes back to it
+    /// after a wait.
     private suspend fun uploadQueuedMediaPass() {
         val upload = mediaUploader ?: return
         val files = store.mediaOutboxFiles ?: return
+        val waiting = mutableSetOf<String>()
         while (synchronized(lock) { liveConnection } != null) {
             val rows = runCatching { store.mediaOutboxPending() }.getOrNull()
             if (rows == null) {
@@ -1272,7 +1323,7 @@ class JournalSyncEngine(
                 scheduleMediaUploadRetry()
                 return
             }
-            val next = rows.firstOrNull { it.blobRef == null } ?: return
+            val next = rows.firstOrNull { it.blobRef == null && it.convoID !in waiting } ?: break
             val file = files.file(next.file)
             try {
                 val blobRef = upload(file, next.contentType)
@@ -1299,10 +1350,10 @@ class JournalSyncEngine(
                     continue
                 }
                 MatronDebug.breadcrumb("queued media ${next.localID} upload didn't get through, will retry: ${e.javaClass.simpleName}")
-                scheduleMediaUploadRetry()
-                return
+                waiting += next.convoID
             }
         }
+        if (waiting.isNotEmpty()) scheduleMediaUploadRetry()
     }
 
     private fun scheduleMediaUploadRetry() {

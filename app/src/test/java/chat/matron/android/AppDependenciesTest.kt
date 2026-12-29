@@ -2,6 +2,7 @@ package chat.matron.android
 
 import androidx.test.core.app.ApplicationProvider
 import chat.matron.android.chat.MediaDiskCache
+import chat.matron.android.journal.MediaOutboxFiles
 import chat.matron.android.journal.db.MatronDatabase
 import chat.matron.android.models.UserSession
 import chat.matron.android.search.SearchDatabase
@@ -152,6 +153,24 @@ class AppDependenciesTest {
         assertNotNull(deps.timelineService(next, "!room:s"))
         assertTrue(deps.hasLiveCore(next))
         Unit
+    }
+
+    /**
+     * The app was stopped while a reply's attachment moved into the send
+     * queue: by the time a chat can open and read its saved reply, the file
+     * is back where that reply looks for it.
+     */
+    @Test
+    fun launch_putsBackAnAttachmentStoppedOnItsWayIntoTheQueue_beforeAnyChatOpens() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val staged = File(context.noBackupFilesDir, "staged-by-a-reply/a.jpg").apply { parentFile!!.mkdirs(); writeText("bytes") }
+        MediaOutboxFiles(File(context.noBackupFilesDir, "media-outbox")).adopt(staged, "L1")
+        assertTrue(!staged.exists())
+
+        val deps = deps()
+        deps.chatService(session())
+
+        assertEquals("bytes", staged.readText())
     }
 
     /**

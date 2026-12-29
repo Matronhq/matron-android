@@ -169,14 +169,14 @@ class JournalStore(
         val sorted = events.filter { it.convoID == convoID }.sortedBy { it.seq }
         val oldest = sorted.firstOrNull()?.seq ?: return emptyList()
         val newest = sorted.last().seq
-        return db.withTransaction {
+        return confirmingSends { confirmedHere -> db.withTransaction {
             val dropped = if (reachesSyncedSeq) emptyList() else eventDao.seqsBefore(convoID, oldest)
             if (dropped.isNotEmpty()) {
                 eventDao.deleteBefore(convoID, oldest)
                 summaryEntryDao.deleteBefore(convoID, oldest)
             }
             // Nested: Room joins the open transaction.
-            insertHistory(sorted, now)
+            insertHistoryInTransaction(sorted, now, onlyIf = null, confirmedHere)
             raiseSyncedSeq(convoID, newest)
             // The chat list row learns what the fetch found: most of these
             // events never came down the socket, so nothing else moved it.
@@ -217,7 +217,7 @@ class JournalStore(
                 if (updated != convo) conversationDao.upsert(updated)
             }
             dropped
-        }
+        } }
     }
 
     // MARK: Snapshot
@@ -559,10 +559,12 @@ class JournalStore(
         expectedOldest: Long?,
         events: List<JournalEvent>,
         now: Long = System.currentTimeMillis(),
-    ): Boolean = db.withTransaction {
-        if (eventDao.minSeq(convoID) != expectedOldest) return@withTransaction false
-        insertHistory(events, now)
-        true
+    ): Boolean = confirmingSends { confirmedHere ->
+        db.withTransaction {
+            if (eventDao.minSeq(convoID) != expectedOldest) return@withTransaction false
+            insertHistoryInTransaction(events, now, onlyIf = null, confirmedHere)
+            true
+        }
     }
 
     /// Each conversation's read marker (see [refreshSummaries]).
@@ -576,12 +578,17 @@ class JournalStore(
         events: List<JournalEvent>,
         now: Long = System.currentTimeMillis(),
         onlyIf: (() -> Boolean)? = null,
-    ): Boolean {
-        // [historyConfirmedSeqs] is not part of the transaction: a failure
-        // undoes the outbox deletes, so it must take these back too.
+    ): Boolean = confirmingSends { insertHistoryInTransaction(events, now, onlyIf, it) }
+
+    /// Runs [block], the outermost transaction of a history write, handing it
+    /// the list [insertHistoryInTransaction] notes confirmed sends in. What a
+    /// transaction doesn't cover waits for its end: a failure undoes the
+    /// outbox deletes, so it takes back the [historyConfirmedSeqs] too, and
+    /// the confirmed attachments' files are deleted only after a commit.
+    private suspend fun <T> confirmingSends(block: suspend (confirmedHere: MutableList<Long>) -> T): T {
         val confirmedHere = mutableListOf<Long>()
         try {
-            return removingConfirmedMediaFiles { insertHistoryInTransaction(events, now, onlyIf, confirmedHere) }
+            return removingConfirmedMediaFiles { block(confirmedHere) }
         } catch (e: Throwable) {
             historyConfirmedSeqs.removeAll(confirmedHere.toSet())
             throw e
@@ -1052,7 +1059,7 @@ class JournalStore(
     /// (see [removingConfirmedMediaFiles]).
     private val removedMediaFiles: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
-    /// Runs [block] (a transaction that may confirm queued attachments), then
+    /// Runs [block] (the outermost transaction, which may confirm queued attachments), then
     /// deletes the files of the rows it removed. A file is deleted only when
     /// no row names it any more, so a transaction that rolled back keeps its
     /// files.

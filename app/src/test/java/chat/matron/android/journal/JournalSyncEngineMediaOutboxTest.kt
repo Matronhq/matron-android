@@ -45,9 +45,13 @@ class JournalSyncEngineMediaOutboxTest {
     private fun ownMediaLine(seq: Long, blobRef: String, type: String = "file", convo: String = "c1") =
         """{"kind":"journal","seq":$seq,"convo_id":"$convo","ts":${System.currentTimeMillis() + 60_000},"sender":"user:alice","type":"$type","payload":{"blob_ref":"$blobRef","name":"n","content_type":"audio/mp4","size":3}}"""
 
+    /// The database under the store [seededStore] made, for a test that breaks it.
+    private lateinit var db: MatronDatabase
+
     private suspend fun seededStore(): JournalStore {
+        db = MatronDatabase.inMemory(context)
         val store = JournalStore(
-            MatronDatabase.inMemory(context), ownSender = "user:alice",
+            db, ownSender = "user:alice",
             mediaOutboxFiles = MediaOutboxFiles(queueDir),
         )
         store.applyColdSnapshot(
@@ -301,6 +305,55 @@ class JournalSyncEngineMediaOutboxTest {
         engine.endSync()
     }
 
+    /// One upload that never gets through (a file the network keeps cutting
+    /// off) must not hold back the attachments of every other conversation.
+    @Test
+    fun anUploadThatKeepsFailingHoldsBackOnlyItsOwnConversation() = runBlocking {
+        val store = seededStore()
+        val uploader = Uploader()
+        val socket = FakeWebSocketConnection().apply { serve(helloOK(0)) }
+        val engine = makeEngine(store, FakeConnector(listOf(socket)), uploader)
+        val stuck = engine.sendMedia("c1", listOf(voiceNote()), caption = null, now = 100).single()
+        val behindIt = engine.sendMedia("c1", listOf(photo()), caption = null, now = 200).single()
+        val elsewhere = engine.sendMedia("c2", listOf(voiceNote()), caption = null, now = 300).single()
+        var stuckFile: String? = store.mediaOutboxRow(stuck)!!.file
+        uploader.answer = { file -> if (file.name == stuckFile) throw java.io.IOException("reset") else "blob-${file.name}" }
+
+        engine.beginSync()
+        engine.waitUntilReady()
+        waitUntil { sentSendOps(socket).isNotEmpty() }
+        delay(100)
+        assertEquals(listOf(elsewhere), sentSendOps(socket).map { it.stringOrNull("local_id") })
+        assertEquals("still waiting", OutboxEntity.STATE_QUEUED, store.mediaOutboxRow(stuck)?.state)
+
+        stuckFile = null
+        waitUntil { sentSendOps(socket).size >= 3 }
+        assertEquals(listOf(elsewhere, stuck, behindIt), sentSendOps(socket).map { it.stringOrNull("local_id") })
+        engine.endSync()
+    }
+
+    /// With half the queue unreadable nothing is sent, and nothing else asks
+    /// for another flush: the engine has to come back to it by itself.
+    @Test
+    fun aQueueThatCannotBeReadIsReadAgainAndSent() = runBlocking {
+        val store = seededStore()
+        val socket = FakeWebSocketConnection().apply { serve(helloOK(0)) }
+        val engine = makeEngine(store, FakeConnector(listOf(socket)), Uploader())
+        store.outboxInsert("T1", "c1", "typed offline", now = 100)
+        val sql = db.openHelper.writableDatabase
+        sql.execSQL("ALTER TABLE media_outbox RENAME TO media_outbox_away")
+
+        engine.beginSync()
+        engine.waitUntilReady()
+        delay(100)
+        assertTrue("half a queue is not sent", sentSendOps(socket).isEmpty())
+
+        sql.execSQL("ALTER TABLE media_outbox_away RENAME TO media_outbox")
+        waitUntil { sentSendOps(socket).isNotEmpty() }
+        assertEquals(listOf("T1"), sentSendOps(socket).map { it.stringOrNull("local_id") })
+        engine.endSync()
+    }
+
     @Test
     fun severalAttachmentsAreOneBatchInOrderWithTheCaptionOnTheFirst() = runBlocking {
         val store = seededStore()
@@ -387,6 +440,86 @@ class JournalSyncEngineMediaOutboxTest {
 
         assertTrue(kept.exists())
         assertFalse(orphan.exists())
+    }
+
+    /// The app was stopped after the file moved in and before its row was
+    /// written: the reply it came from still names it, so it goes back.
+    @Test
+    fun aFileMovedInWithoutItsRowGoesBackAtTheNextLaunch() = runBlocking {
+        val files = MediaOutboxFiles(queueDir)
+        val note = voiceNote()
+        val name = files.adopt(note.file, "L1")
+        assertFalse(note.file.exists())
+        assertTrue(files.hasUnsettledMoves)
+
+        makeEngine(seededStore(), FakeConnector(emptyList()), Uploader()).sweepMediaOutboxFiles()
+
+        assertEquals(listOf<Byte>(1, 2, 3), note.file.readBytes().toList())
+        assertFalse(File(queueDir, name).exists())
+        assertFalse(files.hasUnsettledMoves)
+    }
+
+    /// Stopped just after the row was written: the message is queued, and the
+    /// file is the queue's.
+    @Test
+    fun aFileWhoseRowWasStoredStaysInTheQueue() = runBlocking {
+        val store = seededStore()
+        val engine = makeEngine(store, FakeConnector(emptyList()), Uploader())
+        val note = voiceNote()
+        val id = engine.sendMedia("c1", listOf(note), caption = null).single()
+        assertFalse("nothing is left to settle", MediaOutboxFiles(queueDir).hasUnsettledMoves)
+        val name = store.mediaOutboxRow(id)!!.file
+        File(queueDir, "moving/$name").apply { parentFile!!.mkdirs() }.writeText(note.file.absolutePath)
+
+        engine.sweepMediaOutboxFiles()
+
+        assertTrue(File(queueDir, name).exists())
+        assertFalse(note.file.exists())
+        assertFalse(MediaOutboxFiles(queueDir).hasUnsettledMoves)
+    }
+
+    @Test
+    fun aFileThatCannotGoBackIsKeptAndTriedAgain() = runBlocking {
+        val engine = makeEngine(seededStore(), FakeConnector(emptyList()), Uploader())
+        val note = voiceNote()
+        val name = MediaOutboxFiles(queueDir).adopt(note.file, "L1")
+        // Its folder can't be made while a file has that name.
+        assertTrue(sourceDir.deleteRecursively())
+        sourceDir.writeText("in the way")
+
+        engine.sweepMediaOutboxFiles()
+        assertTrue("the only copy is never deleted", File(queueDir, name).exists())
+
+        assertTrue(sourceDir.delete())
+        engine.sweepMediaOutboxFiles()
+        assertTrue(note.file.exists())
+        assertFalse(File(queueDir, name).exists())
+    }
+
+    /// History confirms the send, and then the same transaction fails: the
+    /// row comes back, so its file (the waiting bubble's picture) must too.
+    @Test
+    fun aHistoryWriteThatFailsKeepsTheQueuedAttachmentAndItsFile() = runBlocking {
+        val store = seededStore()
+        val engine = makeEngine(store, FakeConnector(emptyList()), Uploader())
+        val id = engine.sendMedia("c1", listOf(photo()), caption = null, now = 5_000).single()
+        store.mediaOutboxSetBlobRef(id, "b1")
+        store.mediaOutboxMarkAttempt(id)
+        val file = File(queueDir, store.mediaOutboxRow(id)!!.file)
+        val landed = JournalEvent.fromFrame(parseJsonObjectOrNull(
+            """{"kind":"journal","seq":7,"convo_id":"c1","ts":6000,"sender":"user:alice","type":"image","payload":{"blob_ref":"b1","name":"n","size":2}}"""
+        )!!)!!
+        val sql = db.openHelper.writableDatabase
+        sql.execSQL("CREATE TRIGGER disk_full BEFORE INSERT ON meta WHEN NEW.`key` LIKE 'synced_seq:%' BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+
+        assertTrue(runCatching { store.insertConversationTail(listOf(landed), "c1", reachesSyncedSeq = true) }.isFailure)
+        assertNotNull(store.mediaOutboxRow(id))
+        assertTrue(file.exists())
+
+        sql.execSQL("DROP TRIGGER disk_full")
+        store.insertConversationTail(listOf(landed), "c1", reachesSyncedSeq = true)
+        assertNull(store.mediaOutboxRow(id))
+        assertFalse(file.exists())
     }
 
     @Test
