@@ -406,10 +406,11 @@ fun ChatScreen(
                 if (error != null) {
                     Text(
                         error!!,
-                        color = MaterialTheme.colorScheme.onError,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(0.dp),
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
                     )
                 }
                 if (isFetchingLatest) ChatFetchingStrip()

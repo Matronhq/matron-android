@@ -642,6 +642,24 @@ class ChatViewModelTest {
         assertEquals(2, media.requested.size)
     }
 
+    /// The offline line says it all: a page that could not be loaded puts no
+    /// second message above the chat.
+    @Test
+    fun aFailedLoadSaysNothingMoreWhileOffline() = vmTest { scope ->
+        val fake = FakeTimelineService()
+        fake.snapshotsToEmit = listOf(emptyList())
+        fake.paginateError = RuntimeException("Couldn't reach the server")
+        val vm = makeVM(scope, fake)
+        vm.start().join()
+        vm.paginateBackward()
+        assertEquals("Couldn't reach the server", vm.error.value)
+        waitUntil { fake.connectionStateFlow.subscriptionCount.value > 0 }
+        fake.emitConnectionState(SyncConnectionState.Offline("no connection"))
+        waitUntil { vm.error.value == null }
+        vm.paginateBackward()
+        assertNull(vm.error.value)
+    }
+
     @Test
     fun theChatKnowsWhenThereIsNoConnection() = vmTest { scope ->
         val fake = FakeTimelineService()

@@ -1000,7 +1000,11 @@ class ItemsSync(
                 if (stopped) return DrainOutcome.Clean
                 when (disposition(error)) {
                     FailureDisposition.RETRYABLE -> {
-                        runCatching { store.itemOutboxMarkAttempt(row.localID, error.message) }
+                        runCatching {
+                            val reason = error.message ?: "The journal could not be reached."
+                            store.itemOutboxMarkAttempt(row.localID, reason)
+                            store.itemOutboxMarkUntriedWaiting(reason)
+                        }
                             .onFailure { MatronDebug.breadcrumb("ItemsSync: itemOutboxMarkAttempt failed for ${row.localID}: $it") }
                         // Stop at the first retryable failure: the rest will
                         // fail the same way (offline) and order matters for

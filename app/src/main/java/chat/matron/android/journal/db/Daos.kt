@@ -638,6 +638,12 @@ interface ItemOutboxDao {
     @Query("UPDATE item_outbox SET attempts = attempts + 1, last_error = :error WHERE local_id = :localID")
     suspend fun markAttempt(localID: String, error: String?)
 
+    /// Rows the drain did not get to because an earlier one could not be
+    /// sent: they wait for the same reason. Their attempts stay at 0, since
+    /// nothing of theirs has reached the journal.
+    @Query("UPDATE item_outbox SET last_error = :error WHERE attempts = 0 AND last_error IS NULL AND rejected_reason IS NULL")
+    suspend fun markUntriedWaiting(error: String)
+
     /// The journal refused the row: keep it, with [reason], out of the drain.
     @Query("UPDATE item_outbox SET rejected_reason = :reason WHERE local_id = :localID")
     suspend fun markRejected(localID: String, reason: String)

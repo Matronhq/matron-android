@@ -165,7 +165,10 @@ class ItemsViewsTest {
     fun pendingSendStatePrecedence() {
         assertEquals(SendStateGlyph.Sending, pendingCommentSendState(0, null))
         assertEquals(SendStateGlyph.Queued, pendingCommentSendState(2, null))
-        assertEquals("an error wins regardless of attempts", SendStateGlyph.Failed("offline"), pendingCommentSendState(0, "offline"))
+        assertEquals("a send that did not get through is tried again: not a failure", SendStateGlyph.Queued, pendingCommentSendState(1, "offline"))
+        assertEquals("one held up behind it waits too", SendStateGlyph.Queued, pendingCommentSendState(0, "offline"))
+        assertEquals("Not sent: too long", refusedReplyCaption("too long"))
+        assertEquals("said once", "Not sent: this was already answered.", refusedReplyCaption("Not sent: this was already answered."))
         assertEquals("Sending…", pendingItemRowCaption(false))
         assertEquals("no connection is waiting, never failed", "Waiting to send", pendingItemRowCaption(true))
         assertEquals("Do X, waiting to send", pendingItemRowLabel("Do X", true))

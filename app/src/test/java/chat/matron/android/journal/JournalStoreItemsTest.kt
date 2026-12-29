@@ -284,6 +284,10 @@ class JournalStoreItemsTest {
         store.itemOutboxMarkAttempt("L1", "offline")
         val row = store.itemOutboxRows("it_1").single()
         assertEquals(1, row.attempts); assertEquals("offline", row.lastError)
+        store.itemOutboxMarkUntriedWaiting("no connection")
+        val behind = store.itemOutboxPending().single { it.localID == "L2" }
+        assertEquals("the row behind it waits, not tried yet", 0, behind.attempts); assertEquals("no connection", behind.lastError)
+        assertEquals("a tried row keeps its own error", "offline", store.itemOutboxRows("it_1").single().lastError)
         store.itemOutboxDelete("L1")
         assertEquals(listOf("L2"), store.itemOutboxPending().map { it.localID })
     }

@@ -1651,6 +1651,8 @@ class ChatViewModel(
         connectionTask = scope.launch {
             timeline.connectionState().collect { state ->
                 _isOffline.value = state is SyncConnectionState.Offline
+                // The offline line says it; a failed load says no more.
+                if (state is SyncConnectionState.Offline) _error.value = null
                 if (state is SyncConnectionState.Running) failedRequests.clear()
             }
         }
@@ -1760,7 +1762,7 @@ class ChatViewModel(
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Throwable) {
-                _error.value = error.message ?: error.toString()
+                if (!_isOffline.value) _error.value = error.message ?: error.toString()
             }
         } finally {
             isPaginatingBackward = false

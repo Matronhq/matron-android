@@ -1316,6 +1316,9 @@ class JournalStore(
 
     suspend fun itemOutboxMarkAttempt(localID: String, error: String?) = itemOutboxDao.markAttempt(localID, error)
 
+    /// The rows behind a send that did not get through are waiting too.
+    suspend fun itemOutboxMarkUntriedWaiting(error: String) = itemOutboxDao.markUntriedWaiting(error)
+
     suspend fun itemOutboxDelete(localID: String) = itemOutboxDao.delete(localID)
 
     /// One transaction for a drained outbox row: the server's item (and

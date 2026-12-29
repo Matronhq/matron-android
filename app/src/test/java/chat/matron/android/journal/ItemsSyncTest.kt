@@ -608,6 +608,23 @@ class ItemsSyncTest {
         rig.sync.stop()
     }
 
+    /// The drain stops at the first reply that does not get through, so the
+    /// ones behind it are never tried. They are waiting all the same.
+    @Test
+    fun repliesBehindOneThatDidNotGetThroughAreWaitingToo() = runBlocking {
+        val api = FakeItems(); val rig = make(api)
+        api.failComments = true
+        rig.store.upsertItems(listOf(question()))
+        rig.sync.start()
+        assertTrue(rig.sync.enqueueComment("it_1", "L1", "first", emptyList()))
+        waitUntil { rig.store.itemOutboxRows("it_1").firstOrNull()?.attempts == 1 }
+        assertTrue(rig.sync.enqueueComment("it_1", "L2", "second", emptyList()))
+        waitUntil { rig.store.itemOutboxRows("it_1").all { it.lastError != null } }
+        val second = rig.store.itemOutboxRows("it_1").single { it.localID == "L2" }
+        assertEquals("nothing of it reached the journal", 0, second.attempts)
+        rig.sync.stop()
+    }
+
     @Test
     fun aTapThatWaitedIsNotSentWhenTheQuestionChanged() = runBlocking {
         val api = FakeItems(); val rig = make(api)

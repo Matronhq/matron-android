@@ -314,15 +314,12 @@ fun itemThreadImages(item: TrackerItem?, comments: List<TrackerComment>): List<T
     return cards.flatMap { (body, attachments) -> shown(body, attachments) }.distinctBy { it.blobRef }
 }
 
-/// Maps outbox progress to the shared send glyph: a fresh comment that hasn't
-/// attempted a send yet reads as "Sending…"; once at least one attempt has
-/// been made without an error it's genuinely waiting on connectivity
-/// ("Queued"); any recorded error wins and shows the retry affordance.
-fun pendingCommentSendState(attempts: Int, lastError: String?): SendStateGlyph = when {
-    lastError != null -> SendStateGlyph.Failed(lastError)
-    attempts > 0 -> SendStateGlyph.Queued
-    else -> SendStateGlyph.Sending
-}
+/// Maps outbox progress to the shared send glyph: a fresh reply reads
+/// "Sending…", one whose send did not get through "Waiting to send". The
+/// outbox tries it again on its own, so that is never a failure; a reply the
+/// journal refused has its own footer (`RefusedReplyFooter`).
+fun pendingCommentSendState(attempts: Int, lastError: String?): SendStateGlyph =
+    if (attempts > 0 || lastError != null) SendStateGlyph.Queued else SendStateGlyph.Sending
 
 /// Relative caption for a comment's timestamp ("5 min ago"), computed against
 /// [now] (not the ambient clock) so tests are deterministic. Falls back to an
@@ -988,6 +985,11 @@ private fun PendingView(p: PendingCommentModel, onRetry: () -> Unit, onDiscard: 
     }
 }
 
+/// "Not sent: " and why. A tap held back because its question changed
+/// already says so itself.
+fun refusedReplyCaption(reason: String): String =
+    if (reason.startsWith("Not sent")) reason else "Not sent: $reason"
+
 /// Under a reply the journal refused: why, and the only two ways on — send
 /// it again, or let it go. Nothing retries it on its own.
 @Composable
@@ -995,7 +997,7 @@ private fun RefusedReplyFooter(reason: String, onRetry: () -> Unit, onDiscard: (
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Filled.Error, contentDescription = null, modifier = Modifier.size(12.dp), tint = MatronRed)
-            Text("Not sent: $reason", style = MaterialTheme.typography.labelSmall, color = MatronRed)
+            Text(refusedReplyCaption(reason), style = MaterialTheme.typography.labelSmall, color = MatronRed)
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             TextButton(onClick = onRetry) { Text("Retry") }
