@@ -91,7 +91,7 @@ interface TimelineService {
     val queuesMedia: Boolean get() = false
 
     /// Hands a message's attachments to the offline queue, with [caption] on
-    /// the first. Returns once they are stored (the files are moved out of
+    /// the first. Returns once they are stored (the files are taken out of
     /// where the caller had them); the upload and the send happen later.
     /// Throws only when they could not be stored, with the files left where
     /// they were.

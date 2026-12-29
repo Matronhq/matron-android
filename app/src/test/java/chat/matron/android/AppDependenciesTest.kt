@@ -156,21 +156,25 @@ class AppDependenciesTest {
     }
 
     /**
-     * The app was stopped while a reply's attachment moved into the send
-     * queue: by the time a chat can open and read its saved reply, the file
-     * is back where that reply looks for it.
+     * The app was stopped while handing a reply's attachment to the send
+     * queue: that is settled by the time a chat can open and read its saved
+     * reply. Here the message was never queued, so the reply keeps its file
+     * and the queue's copy goes.
      */
     @Test
-    fun launch_putsBackAnAttachmentStoppedOnItsWayIntoTheQueue_beforeAnyChatOpens() {
+    fun launch_settlesAnAttachmentStoppedOnItsWayIntoTheQueue_beforeAnyChatOpens() {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val staged = File(context.noBackupFilesDir, "staged-by-a-reply/a.jpg").apply { parentFile!!.mkdirs(); writeText("bytes") }
-        MediaOutboxFiles(File(context.noBackupFilesDir, "media-outbox")).adopt(staged, "L1")
-        assertTrue(!staged.exists())
+        val queue = MediaOutboxFiles(File(context.noBackupFilesDir, "media-outbox"))
+        val copy = queue.file(queue.copyIn(staged, "L1"))
+        assertTrue(copy.exists())
 
         val deps = deps()
         deps.chatService(session())
 
         assertEquals("bytes", staged.readText())
+        assertTrue(!copy.exists())
+        assertTrue(!queue.hasUnsettledHandovers)
     }
 
     /**
