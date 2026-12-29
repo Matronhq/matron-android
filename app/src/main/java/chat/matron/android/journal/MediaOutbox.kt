@@ -56,12 +56,13 @@ class MediaOutboxFiles(val directory: File) {
         return name
     }
 
-    /// These copies' rows are stored: their originals go.
+    /// These copies' rows are stored: their originals go. The note of one
+    /// that can't be deleted stays, and the next [settle] tries again.
     fun handedOver(names: Collection<String>) {
         for (name in names) {
             val note = File(handovers, name)
-            runCatching { File(note.readText()).delete() }
-            note.delete()
+            val original = runCatching { File(note.readText()) }.getOrNull() ?: continue
+            if (!original.exists() || original.delete()) note.delete()
         }
     }
 
@@ -83,7 +84,9 @@ class MediaOutboxFiles(val directory: File) {
     /// finishes the hand-over of those, and deletes the rest (a copy whose
     /// row was never written, or a file whose row has just gone).
     fun settle(kept: Set<String>) {
-        handedOver(handovers.list().orEmpty().filter { it in kept })
-        directory.listFiles()?.filter { it.name !in kept }?.forEach { it.deleteRecursively() }
+        val (queued, dropped) = handovers.list().orEmpty().partition { it in kept }
+        handedOver(queued)
+        dropped.forEach { remove(it) }
+        directory.listFiles()?.filter { it != handovers && it.name !in kept }?.forEach { it.deleteRecursively() }
     }
 }
