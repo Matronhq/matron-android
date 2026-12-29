@@ -113,7 +113,7 @@ class JournalSyncEngineMediaOutboxTest {
         assertEquals(3L, row.size)
         assertNull("not uploaded yet", row.blobRef)
         assertEquals(0, row.attempts)
-        assertFalse("the file moved into the queue's folder", note.file.exists())
+        assertFalse("the file is the queue's now", note.file.exists())
         assertTrue(File(queueDir, row.file).exists())
         assertTrue(uploader.uploaded.isEmpty())
         assertEquals("the app is told, so it can ask to be woken when there is a network", 1, announced)
@@ -442,58 +442,55 @@ class JournalSyncEngineMediaOutboxTest {
         assertFalse(orphan.exists())
     }
 
-    /// The app was stopped after the file moved in and before its row was
-    /// written: the reply it came from still names it, so it goes back.
+    /// The app was stopped after the file was copied in and before its row was
+    /// written: nothing was queued, and the reply it came from keeps it.
     @Test
-    fun aFileMovedInWithoutItsRowGoesBackAtTheNextLaunch() = runBlocking {
+    fun aFileCopiedInWithoutItsRowIsStillTheRepliesAtTheNextLaunch() = runBlocking {
         val files = MediaOutboxFiles(queueDir)
         val note = voiceNote()
-        val name = files.adopt(note.file, "L1")
-        assertFalse(note.file.exists())
-        assertTrue(files.hasUnsettledMoves)
+        val name = files.copyIn(note.file, "L1")
+        assertTrue(files.hasUnsettledHandovers)
 
         makeEngine(seededStore(), FakeConnector(emptyList()), Uploader()).sweepMediaOutboxFiles()
 
         assertEquals(listOf<Byte>(1, 2, 3), note.file.readBytes().toList())
-        assertFalse(File(queueDir, name).exists())
-        assertFalse(files.hasUnsettledMoves)
+        assertFalse("the queue's copy is of no use", File(queueDir, name).exists())
+        assertFalse(files.hasUnsettledHandovers)
     }
 
-    /// Stopped just after the row was written: the message is queued, and the
-    /// file is the queue's.
+    /// Stopped just after the row was written: the message is queued, so the
+    /// original goes and its reply is not offered again.
     @Test
-    fun aFileWhoseRowWasStoredStaysInTheQueue() = runBlocking {
+    fun anOriginalLeftBehindByAQueuedMessageGoesAtTheNextLaunch() = runBlocking {
         val store = seededStore()
         val engine = makeEngine(store, FakeConnector(emptyList()), Uploader())
         val note = voiceNote()
         val id = engine.sendMedia("c1", listOf(note), caption = null).single()
-        assertFalse("nothing is left to settle", MediaOutboxFiles(queueDir).hasUnsettledMoves)
+        assertFalse("nothing is left to settle", MediaOutboxFiles(queueDir).hasUnsettledHandovers)
         val name = store.mediaOutboxRow(id)!!.file
-        File(queueDir, "moving/$name").apply { parentFile!!.mkdirs() }.writeText(note.file.absolutePath)
+        note.file.writeBytes(byteArrayOf(1, 2, 3))
+        File(queueDir, "handovers/$name").apply { parentFile!!.mkdirs() }.writeText(note.file.absolutePath)
 
         engine.sweepMediaOutboxFiles()
 
         assertTrue(File(queueDir, name).exists())
         assertFalse(note.file.exists())
-        assertFalse(MediaOutboxFiles(queueDir).hasUnsettledMoves)
+        assertFalse(MediaOutboxFiles(queueDir).hasUnsettledHandovers)
     }
 
+    /// The row can't be written: the caller still has its file, and the queue
+    /// keeps nothing.
     @Test
-    fun aFileThatCannotGoBackIsKeptAndTriedAgain() = runBlocking {
-        val engine = makeEngine(seededStore(), FakeConnector(emptyList()), Uploader())
+    fun aMessageWhoseRowCannotBeWrittenLeavesTheFileWithTheCaller() = runBlocking {
+        val store = seededStore()
+        val engine = makeEngine(store, FakeConnector(emptyList()), Uploader())
         val note = voiceNote()
-        val name = MediaOutboxFiles(queueDir).adopt(note.file, "L1")
-        // Its folder can't be made while a file has that name.
-        assertTrue(sourceDir.deleteRecursively())
-        sourceDir.writeText("in the way")
+        db.openHelper.writableDatabase.execSQL("ALTER TABLE media_outbox RENAME TO media_outbox_away")
 
-        engine.sweepMediaOutboxFiles()
-        assertTrue("the only copy is never deleted", File(queueDir, name).exists())
+        assertTrue(runCatching { engine.sendMedia("c1", listOf(note), caption = "x") }.isFailure)
 
-        assertTrue(sourceDir.delete())
-        engine.sweepMediaOutboxFiles()
-        assertTrue(note.file.exists())
-        assertFalse(File(queueDir, name).exists())
+        assertEquals(listOf<Byte>(1, 2, 3), note.file.readBytes().toList())
+        assertTrue(queueDir.walkTopDown().none { it.isFile })
     }
 
     /// History confirms the send, and then the same transaction fails: the
@@ -532,7 +529,7 @@ class JournalSyncEngineMediaOutboxTest {
         val failure = runCatching { engine.sendMedia("c1", listOf(good, missing), caption = "x") }
 
         assertTrue(failure.isFailure)
-        assertTrue("the first file is put back for the composer to keep", good.file.exists())
+        assertTrue("the first file is still there for the composer to keep", good.file.exists())
         assertTrue(store.mediaOutboxPending().isEmpty())
     }
 
