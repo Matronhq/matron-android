@@ -478,6 +478,27 @@ class JournalSyncEngineMediaOutboxTest {
         assertFalse(MediaOutboxFiles(queueDir).hasUnsettledHandovers)
     }
 
+    /// An original that can't be deleted yet is tried again, not forgotten.
+    @Test
+    fun anOriginalThatCannotBeDeletedYetGoesAtALaterLaunch() {
+        val files = MediaOutboxFiles(queueDir)
+        // A folder with something in it stands in for a file that won't go.
+        val original = File(sourceDir, "stuck.jpg").apply { mkdirs() }
+        val inside = File(original, "x").apply { writeText("x") }
+        val name = "L1.jpg"
+        files.file(name).writeText("copy")
+        File(queueDir, "handovers/$name").apply { parentFile!!.mkdirs() }.writeText(original.absolutePath)
+
+        files.settle(setOf(name))
+        assertTrue(files.hasUnsettledHandovers)
+
+        inside.delete()
+        files.settle(setOf(name))
+        assertFalse(original.exists())
+        assertFalse(files.hasUnsettledHandovers)
+        assertTrue(files.file(name).exists())
+    }
+
     /// The row can't be written: the caller still has its file, and the queue
     /// keeps nothing.
     @Test
