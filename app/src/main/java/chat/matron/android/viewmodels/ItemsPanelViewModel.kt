@@ -65,6 +65,9 @@ class ItemsPanelViewModel(
         val title: String,
         val attempts: Int,
         val lastError: String?,
+        /// The journal's words when it refused the new item outright: the
+        /// row then waits for the user's Retry or Discard, not a connection.
+        val refusedReason: String? = null,
     )
 
     private val _itemsScope = MutableStateFlow(convoID?.let { ItemsScope.Convo(it) } ?: ItemsScope.All)
@@ -247,7 +250,10 @@ class ItemsPanelViewModel(
                         ?: return@mapNotNull null
                     val kind = ItemKind.fromWire(payload.kind) ?: return@mapNotNull null
                     if (current is ItemsScope.Convo && payload.convoID != current.id) return@mapNotNull null
-                    PendingItem(id = row.localID, kind = kind, title = payload.title, attempts = row.attempts, lastError = row.lastError)
+                    PendingItem(
+                        id = row.localID, kind = kind, title = payload.title, attempts = row.attempts, lastError = row.lastError,
+                        refusedReason = row.rejectedReason,
+                    )
                 }
             }
         }
@@ -257,6 +263,12 @@ class ItemsPanelViewModel(
         refreshJob?.cancel()
         refreshJob = scope.launch { runRefresh(surfaceFailure = false) }
     }
+
+    /// Retry on a new item the journal refused: it is sent again now.
+    suspend fun retryCreate(localID: String) = sync.retryComment(localID)
+
+    /// Discard on a new item the journal refused: it leaves the list.
+    suspend fun discardCreate(localID: String) = sync.discardComment(localID)
 
     /// Pull to refresh. A failed fetch surfaces through [error] (spec §7:
     /// "refresh failure surfaces via the view model's existing error") —

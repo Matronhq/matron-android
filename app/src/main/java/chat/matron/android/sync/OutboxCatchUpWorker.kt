@@ -42,6 +42,8 @@ class OutboxCatchUpWorker(
         val session = runCatching { deps.auth.restoreSession() }.getOrNull() ?: return Result.success()
         runCatching { deps.backgroundCatchUp(session, isAppVisible = ::isAppInForeground) }
             .onFailure { MatronDebug.breadcrumb("OutboxCatchUpWorker: catch-up failed: $it") }
+        runCatching { deps.drainItemOutbox(session) }
+            .onFailure { MatronDebug.breadcrumb("OutboxCatchUpWorker: item outbox drain failed: $it") }
         // Store housekeeping rides the same periodic wake rather than a
         // second worker (apple #212's `JournalMaintenance` runs on an
         // in-process hourly timer, which never ticks for a phone whose

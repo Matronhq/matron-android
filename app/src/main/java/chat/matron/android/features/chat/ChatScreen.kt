@@ -1,6 +1,7 @@
 package chat.matron.android.features.chat
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -405,10 +406,11 @@ fun ChatScreen(
                 if (error != null) {
                     Text(
                         error!!,
-                        color = MaterialTheme.colorScheme.onError,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(0.dp),
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
                     )
                 }
                 if (isFetchingLatest) ChatFetchingStrip()
@@ -643,6 +645,7 @@ fun TimelineList(
     // Not "No messages yet" while the opened chat's messages are on their way.
     val fetchingLatest by chatVM.isFetchingLatest.collectAsStateWithLifecycle()
     val settledEmpty = settledEmptyNow && !fetchingLatest
+    val offline by chatVM.isOffline.collectAsStateWithLifecycle()
     val lastRenderableItemID by chatVM.lastRenderableItemID.collectAsStateWithLifecycle()
     val children by stripVM.children.collectAsStateWithLifecycle()
     val attachmentError by chatVM.attachmentError.collectAsStateWithLifecycle()
@@ -789,11 +792,26 @@ fun TimelineList(
             }
     }
 
-    Box(modifier = modifier.fillMaxSize()) {
+    Column(modifier = modifier.fillMaxSize()) {
+    // No connection: say so here too, not only on the chat list. An empty
+    // chat carries the same news in its placeholder.
+    if (offline && !settledEmpty) {
+        androidx.compose.material3.Text(
+            chat.matron.android.designsystem.CHAT_OFFLINE_NOTICE,
+            style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+            color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(androidx.compose.material3.MaterialTheme.colorScheme.surfaceVariant)
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+        )
+    }
+    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
         when {
             settledEmpty -> EmptyChatPlaceholder(
                 botName = "",
                 modifier = Modifier.fillMaxSize(),
+                offline = offline,
             )
             rows.isEmpty() -> TimelineLoadingIndicator(modifier = Modifier.align(Alignment.Center))
             else -> LazyColumn(
@@ -865,6 +883,7 @@ fun TimelineList(
                 modifier = Modifier.align(Alignment.TopCenter),
             )
         }
+    }
     }
 }
 

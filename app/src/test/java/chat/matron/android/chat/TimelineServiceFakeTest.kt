@@ -186,8 +186,12 @@ class FakeTimelineService : TimelineService {
         if (sentImages.size + sentFiles.size >= limit) throw RuntimeException("test media send failure")
     }
 
+    /// Thrown by every [paginateBackward] while set.
+    var paginateError: Exception? = null
+
     override suspend fun paginateBackward(requestSize: Int): Boolean {
         paginateCalls++
+        paginateError?.let { throw it }
         return false
     }
 

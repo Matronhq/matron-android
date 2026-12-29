@@ -826,12 +826,8 @@ class JournalTimelineService(
 
     override suspend fun markAsRead() {
         val maxSeq = store.maxSeq(convoID) ?: return
-        try {
-            engine.sendOp(ClientOp.ReadMarker(convoID, maxSeq))
-        } catch (e: JournalSyncError) {
-            // Best-effort; the next markAsRead after reconnect converges devices.
-            if (e !is JournalSyncError.Offline) throw e
-        }
+        // Offline, the marker is remembered and sent at the next connect.
+        engine.markRead(convoID, maxSeq)
     }
 }
 

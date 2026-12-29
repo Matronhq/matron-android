@@ -750,6 +750,16 @@ class ItemsSync(
         }
     }
 
+    /// Whether anything in the item outbox is still to be sent (refused rows
+    /// wait on the user, not on a connection, and do not count).
+    suspend fun hasPendingOutbox(): Boolean =
+        !stopped && runCatching { store.itemOutboxPending().isNotEmpty() }.getOrDefault(false)
+
+    /// Whether a drain pass is sending right now. [drainOutbox] returns at
+    /// once when one is already running, so a caller that must wait for the
+    /// outbox to be sent (a background wake) watches this.
+    fun isDraining(): Boolean = synchronized(lock) { draining }
+
     /// The drain itself is kicked in the background, NOT awaited: the write
     /// is already durable once the outbox row lands, and the drain's own
     /// retry/backoff loop owns delivery from here.
@@ -863,7 +873,7 @@ class ItemsSync(
     /// needs a third behaviour beyond retry/poison — leave the row alone and
     /// stop, rather than deleting it or bumping its attempt count. POISON is
     /// the journal refusing the request itself: a reply is then kept, marked
-    /// refused, for the user to retry or discard; a create is dropped.
+    /// refused, for the user to retry or discard; a new item likewise.
     private enum class FailureDisposition { RETRYABLE, POISON, PAUSE }
 
     private fun disposition(error: Throwable): FailureDisposition = when (error) {
@@ -990,25 +1000,26 @@ class ItemsSync(
                 if (stopped) return DrainOutcome.Clean
                 when (disposition(error)) {
                     FailureDisposition.RETRYABLE -> {
-                        runCatching { store.itemOutboxMarkAttempt(row.localID, error.message) }
+                        runCatching {
+                            val reason = error.message ?: "The journal could not be reached."
+                            store.itemOutboxMarkAttempt(row.localID, reason)
+                            store.itemOutboxMarkUntriedWaiting(reason)
+                        }
                             .onFailure { MatronDebug.breadcrumb("ItemsSync: itemOutboxMarkAttempt failed for ${row.localID}: $it") }
                         // Stop at the first retryable failure: the rest will
                         // fail the same way (offline) and order matters for
                         // comments on one item.
                         return DrainOutcome.Retry(row.attempts + 1)
                     }
-                    FailureDisposition.POISON -> if (row.op == ItemOutboxEntity.OP_COMMENT) {
-                        // Never dropped: the user's words and files stay in the
-                        // thread as a failed reply, out of the drain until they
-                        // retry or discard it.
+                    FailureDisposition.POISON -> {
+                        // Never dropped: the user's words and files stay, as
+                        // a failed reply in the thread or a failed new item in
+                        // the list, out of the drain until they retry or
+                        // discard it.
                         val reason = rejectionReason(error)
                         MatronDebug.breadcrumb("ItemsSync: outbox row ${row.localID} refused ($error) — kept as failed")
                         runCatching { store.itemOutboxMarkRejected(row.localID, reason) }
                             .onFailure { MatronDebug.breadcrumb("ItemsSync: itemOutboxMarkRejected failed for ${row.localID}: $it") }
-                    } else {
-                        MatronDebug.breadcrumb("ItemsSync: outbox row ${row.localID} rejected non-retryably ($error) — dropping")
-                        runCatching { store.itemOutboxDelete(row.localID) }
-                            .onFailure { MatronDebug.breadcrumb("ItemsSync: itemOutboxDelete failed for poisoned row ${row.localID}: $it") }
                     }
                     FailureDisposition.PAUSE -> {
                         MatronDebug.breadcrumb("ItemsSync: outbox row ${row.localID} paused (auth/session rejected): $error — left queued")

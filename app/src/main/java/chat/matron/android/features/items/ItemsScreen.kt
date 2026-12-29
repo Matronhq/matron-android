@@ -115,7 +115,9 @@ fun ItemsScreen(
                     model = ItemsListModel(
                         needsYou = sections.needsYou, tasks = sections.tasks, decisions = sections.decisions, done = sections.done,
                         originTitles = titles, isSupported = isSupported, isRefreshing = isRefreshing,
-                        pending = pending.map { PendingItemRowModel(it.id, it.kind, it.title, isFailed = it.lastError != null, error = it.lastError) },
+                        pending = pending.map {
+                            PendingItemRowModel(it.id, it.kind, it.title, isFailed = it.lastError != null, error = it.lastError, refusedReason = it.refusedReason)
+                        },
                     ),
                     scope = scope,
                     convoID = viewModel.convoID,
@@ -124,6 +126,8 @@ fun ItemsScreen(
                     onMove = { id, index -> coroutineScope.launch { viewModel.move(id, index) } },
                     onCreate = { showCreate = true },
                     onOpenConversation = onOpenConversation,
+                    onRetryPending = { id -> coroutineScope.launch { viewModel.retryCreate(id) } },
+                    onDiscardPending = { id -> coroutineScope.launch { viewModel.discardCreate(id) } },
                 )
             }
         }

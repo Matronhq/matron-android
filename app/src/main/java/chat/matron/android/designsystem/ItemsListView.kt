@@ -55,8 +55,11 @@ data class PendingItemRowModel(
     val id: String,
     val kind: ItemKind,
     val title: String,
+    /// An earlier try did not get through (no connection): still waiting.
     val isFailed: Boolean,
     val error: String?,
+    /// The journal refused it: shown as failed, with Retry and Discard.
+    val refusedReason: String? = null,
 )
 
 /// Everything the list renders, supplied by the host from
@@ -128,6 +131,9 @@ fun ItemsListView(
     onOpenConversation: (String) -> Unit,
     modifier: Modifier = Modifier,
     thumbnail: (TrackerItem) -> Any? = { null },
+    /// Retry / Discard on a new item the journal refused, by its local id.
+    onRetryPending: (String) -> Unit = {},
+    onDiscardPending: (String) -> Unit = {},
 ) {
     Column(modifier.fillMaxSize()) {
         Row(
@@ -182,7 +188,12 @@ fun ItemsListView(
                 if (model.pending.isNotEmpty()) {
                     sectionHeader("Pending")
                     items(model.pending, key = { "pending-${it.id}" }) { row ->
-                        RowCard { PendingItemRow(row.kind, row.title, row.isFailed, Modifier.padding(12.dp)) }
+                        RowCard {
+                            PendingItemRow(
+                                row.kind, row.title, row.isFailed, Modifier.padding(12.dp), refusedReason = row.refusedReason,
+                                onRetry = { onRetryPending(row.id) }, onDiscard = { onDiscardPending(row.id) },
+                            )
+                        }
                     }
                 }
                 section("Needs you", model.needsYou, scope, model.originTitles, movable = false, onSelect, onMove, onOpenConversation, thumbnail)

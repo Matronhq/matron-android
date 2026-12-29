@@ -992,6 +992,35 @@ class JournalStore(
         wipeMissionTables()
     }
 
+    // MARK: Read markers owed
+
+    /// Remembers that [convoID] was read up to [upToSeq] while there was no
+    /// connection to say so. Kept in `meta`, so it survives a relaunch; only
+    /// the furthest read per conversation is kept.
+    suspend fun oweReadMarker(convoID: String, upToSeq: Long) {
+        db.withTransaction {
+            val key = READ_OWED_PREFIX + convoID
+            val owed = metaDao.value(key)?.toLongOrNull() ?: 0L
+            if (upToSeq > owed) metaDao.upsert(MetaEntity(key, upToSeq.toString()))
+        }
+    }
+
+    /// Every read marker still to be sent: conversation to sequence.
+    suspend fun owedReadMarkers(): Map<String, Long> =
+        metaDao.withPrefix(READ_OWED_PREFIX).mapNotNull { row ->
+            row.value.toLongOrNull()?.let { row.key.removePrefix(READ_OWED_PREFIX) to it }
+        }.toMap()
+
+    /// The marker for [convoID] went out up to [upToSeq]; a later read made
+    /// meanwhile stays owed.
+    suspend fun clearOwedReadMarker(convoID: String, upToSeq: Long) {
+        db.withTransaction {
+            val key = READ_OWED_PREFIX + convoID
+            val owed = metaDao.value(key)?.toLongOrNull() ?: return@withTransaction
+            if (owed <= upToSeq) metaDao.delete(key)
+        }
+    }
+
     // MARK: Outbox
 
     /// Enqueues one unsent text message. Idempotent on [localID] so a retry
@@ -1286,6 +1315,9 @@ class JournalStore(
     override fun itemOutboxCommentsFlow(): Flow<List<ItemOutboxEntity>> = itemOutboxDao.commentsFlow()
 
     suspend fun itemOutboxMarkAttempt(localID: String, error: String?) = itemOutboxDao.markAttempt(localID, error)
+
+    /// The rows behind a send that did not get through are waiting too.
+    suspend fun itemOutboxMarkUntriedWaiting(error: String) = itemOutboxDao.markUntriedWaiting(error)
 
     suspend fun itemOutboxDelete(localID: String) = itemOutboxDao.delete(localID)
 
@@ -1925,6 +1957,7 @@ class JournalStore(
 
     companion object {
         private const val CURSOR_KEY = "cursor"
+        private const val READ_OWED_PREFIX = "read_owed:"
 
         /// `meta` key of the cursor when this device switched to
         /// [SyncScope.FOR_YOU].

@@ -936,6 +936,23 @@ class AppDependencies(
     /** Whether a queued photo, file or voice note is still to be sent. */
     suspend fun hasPendingMediaOutbox(session: UserSession): Boolean = core(session).engine.hasPendingMediaOutbox()
 
+    /**
+     * Sends what the item outbox holds (replies, taps and new items written
+     * offline), bounded for a background wake. Without it they would wait
+     * until the app is next opened. Returns whether anything is still queued.
+     */
+    suspend fun drainItemOutbox(session: UserSession, budgetMs: Long = 20_000): Boolean {
+        val items = core(session).itemsSync
+        if (!items.hasPendingOutbox()) return false
+        withTimeoutOrNull(budgetMs) {
+            items.drainOutbox()
+            // A pass already running (started as the connection came up)
+            // makes the call above return at once: wait for that pass too.
+            while (items.isDraining()) delay(250)
+        }
+        return items.hasPendingOutbox()
+    }
+
     fun chatService(session: UserSession): ChatService {
         val core = core(session)
         return JournalChatService(store = core.store, engine = core.engine)
