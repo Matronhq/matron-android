@@ -167,6 +167,8 @@ class ItemsViewsTest {
         assertEquals(SendStateGlyph.Queued, pendingCommentSendState(2, null))
         assertEquals("a send that did not get through is tried again: not a failure", SendStateGlyph.Queued, pendingCommentSendState(1, "offline"))
         assertEquals("one held up behind it waits too", SendStateGlyph.Queued, pendingCommentSendState(0, "offline"))
+        assertEquals("no tap is offered where nothing takes one", "Waiting to send", queuedSendLabel(canTry = false))
+        assertEquals("Waiting to send. Tap to try now.", queuedSendLabel(canTry = true))
         assertEquals("Not sent: too long", refusedReplyCaption("too long"))
         assertEquals("said once", "Not sent: this was already answered.", refusedReplyCaption("Not sent: this was already answered."))
         assertEquals("Sending…", pendingItemRowCaption(false))

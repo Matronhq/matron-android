@@ -31,6 +31,11 @@ sealed interface SendStateGlyph {
     data class Failed(val reason: String) : SendStateGlyph
 }
 
+/// What a screen reader says for a waiting message: it offers a tap only
+/// where one does something.
+fun queuedSendLabel(canTry: Boolean): String =
+    if (canTry) "Waiting to send. Tap to try now." else "Waiting to send"
+
 /// Small footer indicator under an own-message bubble reflecting the send
 /// state. [SendStateGlyph.Sent] is the default and renders nothing (a checkmark
 /// on every row would clutter the timeline); [SendStateGlyph.Sending] shows a
@@ -68,7 +73,7 @@ fun SendStateIndicator(
             // (like Failed) so a tap can force a send attempt / reconnect
             // nudge via the same onRetry plumbing.
             modifier
-                .semantics { contentDescription = "Waiting to send. Tap to try now." }
+                .semantics { contentDescription = queuedSendLabel(canTry = onRetry != null) }
                 .then(if (onRetry != null) Modifier.clickable { onRetry() } else Modifier),
         ) {
             Icon(
