@@ -149,6 +149,34 @@ class PushNotificationsScreenTest {
         node(By.text("Ask bob"))
     }
 
+    /// A question answered on another device: the badge message takes its
+    /// notification away, gives the one left the new number and posts nothing.
+    @Test
+    fun badgeMessageClearsAnAnsweredItem() {
+        shell("pm grant ${context.packageName} ${Manifest.permission.POST_NOTIFICATIONS}")
+        val notifier = PushNotifier(context)
+        val handler = PushMessageHandler(
+            notifier, privateKey = { recipient }, signedIn = { true },
+            itemNeedsUser = { it != "it_77" },
+        )
+        handler.handle(mapOf("type" to "alert", "convo_id" to "c-9", "seq" to "314", "kind" to "attention", "item_id" to "it_77", "box" to itemBox, "badge" to "2"))
+        handler.handle(mapOf("type" to "alert", "convo_id" to "c-2", "seq" to "9", "kind" to "attention", "item_id" to "it_78", "title" to "Rename the column?", "body" to "Two tables use the old name.", "badge" to "2"))
+        device.openNotification()
+        node(By.text("Deploy to box-a? ✅"))
+        node(By.text("Rename the column?"))
+        screenshot("badge-before")
+
+        assertEquals(PushMessageHandler.Outcome.UPDATED, handler.handle(mapOf("type" to "badge", "badge" to "1")))
+        assertTrue(device.wait(Until.gone(By.text("Deploy to box-a? ✅")), timeout))
+        node(By.text("Rename the column?"))
+        // The system applies both changes a moment later; nothing comes back.
+        Thread.sleep(1_000)
+        val left = context.getSystemService(android.app.NotificationManager::class.java)
+            .activeNotifications.filter { it.id == PushNotifier.NOTIFICATION_ID }
+        assertEquals(listOf("item:it_78" to 1), left.map { it.tag to it.notification.number })
+        screenshot("badge-after")
+    }
+
     private fun settings(appearance: MatronAppearance, suffix: String) {
         val view = NotifyView(
             NotifySettings(NotifySettings.Mode.COORDINATOR, NotifySettings.preset(NotifySettings.Mode.COORDINATOR)!!, hasCoordinator = true, convos = emptyList()),

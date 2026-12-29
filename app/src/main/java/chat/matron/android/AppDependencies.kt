@@ -70,6 +70,8 @@ import chat.matron.android.journal.StoreDiagnostics
 import chat.matron.android.journal.JournalSyncEngine
 import chat.matron.android.journal.OkHttpWebSocketConnector
 import chat.matron.android.journal.db.MatronDatabase
+import chat.matron.android.models.ItemAwaiting
+import chat.matron.android.models.ItemState
 import chat.matron.android.models.LaunchTimeline
 import chat.matron.android.models.MatronDebug
 import chat.matron.android.models.UserSession
@@ -89,6 +91,7 @@ import chat.matron.android.push.PushMessageHandler
 import chat.matron.android.push.PushNotificationActions
 import chat.matron.android.push.PushNotifier
 import chat.matron.android.push.PushRegistration
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.runBlocking
@@ -439,7 +442,25 @@ class AppDependencies(
         privateKey = { pushKeyStore?.privateKey() },
         signedIn = { runCatching { runBlocking { auth.restoreSession() } }.getOrNull() != null },
         generation = { pushGeneration },
+        itemNeedsUser = ::itemNeedsUser,
     )
+
+    /**
+     * Whether the journal still has the item open and awaiting the user;
+     * null when it can't be read. Like [answerItem] it may run with no
+     * session core.
+     */
+    private suspend fun itemNeedsUser(itemID: String): Boolean? {
+        val session = runCatching { auth.restoreSession() }.getOrNull() ?: return null
+        val item = try {
+            JournalApi(session.homeserverURL, sharedClient, session.accessToken).item(itemID).item
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return null
+        }
+        return item.state == ItemState.OPEN && item.awaiting == ItemAwaiting.USER
+    }
 
     /**
      * A button tapped on an item's notification: the same answer a tap on
