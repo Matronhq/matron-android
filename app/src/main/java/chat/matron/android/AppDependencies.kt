@@ -294,6 +294,12 @@ class AppDependencies(
          * the previous user's rows after the wipe.
          */
         var backfillJob: Job? = null,
+        /**
+         * The launch sweep of the queued attachments' folder. The folder is
+         * shared by every sign-in, so sign-out waits for it: a late one would
+         * delete a file the next account had just queued.
+         */
+        val mediaSweepJob: Job? = null,
         /** Invite links waiting to be shown once; in memory only. */
         val inviteLinks: chat.matron.android.journal.RevealedInviteLinks =
             chat.matron.android.journal.RevealedInviteLinks(CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)),
@@ -586,9 +592,13 @@ class AppDependencies(
             engine.onQueuedWithoutConnection = {
                 runCatching { chat.matron.android.sync.OutboxCatchUpWorker.flushWhenOnline(context) }
             }
-            // Files a crash left in the queue's folder with no row.
-            appScope.launch { runCatching { engine.sweepMediaOutboxFiles() } }
         }
+        // Files a crash left in the queue's folder with no row. One it stopped
+        // while moving in goes back to the reply it came from, and that has to
+        // happen before a composer reads its saved reply, so then (only then)
+        // it is waited for.
+        val mediaSweepJob = if (live) appScope.launch { runCatching { engine.sweepMediaOutboxFiles() } } else null
+        if (live && mediaOutboxFiles.hasUnsettledMoves) runBlocking { mediaSweepJob?.join() }
         val maintenance = JournalMaintenance(
             store = store,
             search = search,
@@ -635,7 +645,7 @@ class AppDependencies(
         val core = JournalCore(
             api, db, dbFile, store, engine, maintenance, itemsSync, missionsSync, memoriesSync,
             pinsSync = pinsSync, coordinatorSync = coordinatorSync, notifySettings = notifySettings,
-            revocation = revocation, userID = session.userID,
+            mediaSweepJob = mediaSweepJob, revocation = revocation, userID = session.userID,
         )
         // The account lock: every answer and the socket say whether it holds.
         api.accountLock = accountLock
@@ -1468,6 +1478,8 @@ class AppDependencies(
                 // after the search wipe below.
                 core.backfillJob?.cancel()
                 core.backfillJob?.join()
+                core.mediaSweepJob?.cancel()
+                core.mediaSweepJob?.join()
                 // Stop the sweeper too, and WAIT for a pass already running:
                 // one suspended in `search.removeAll` would otherwise resume
                 // after the wipe below and stamp `maintenance_last_run` on an

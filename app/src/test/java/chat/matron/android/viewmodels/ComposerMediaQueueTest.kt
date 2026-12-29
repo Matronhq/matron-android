@@ -37,6 +37,8 @@ class ComposerMediaQueueTest {
         val queued = mutableListOf<Queued>()
         var nextError: Throwable? = null
         var gate: CompletableDeferred<Unit>? = null
+        /// Holds the composer between the queue's write and hearing of it.
+        var afterStoring: CompletableDeferred<Unit>? = null
         val directSends: Int get() = plain.sentFiles.size + plain.sentImages.size
 
         override val queuesMedia: Boolean get() = true
@@ -48,6 +50,7 @@ class ComposerMediaQueueTest {
                 check(attachment.file.renameTo(File(queueDirectory, "$index-${queued.size}-${attachment.file.name}")))
             }
             queued += Queued(attachments, caption)
+            afterStoring?.await()
         }
     }
 
@@ -55,10 +58,14 @@ class ComposerMediaQueueTest {
     private val store = UnsentReplyStore(File(root, "boxes"), File(root, "staging"))
     private val timeline = QueueingTimeline(File(root, "queue").apply { mkdirs() })
 
-    private fun makeVM() = ComposerViewModel(
+    private fun makeVM(store: UnsentReplyStore = this.store) = ComposerViewModel(
         "c1", timeline, emptyList(), RecentStartFolders(InMemoryKeyValueStore()),
         store.stagingDirectory, unsentReplies = store,
     )
+
+    /// What the next launch reads from disk at this point.
+    private fun relaunchedStore() =
+        UnsentReplyStore(store.directory, store.stagingDirectory).apply { sweepOrphans() }
 
     private fun tempFile(name: String): File =
         File(Files.createTempDirectory("attach").toFile(), name).apply { writeText("bytes") }
@@ -143,10 +150,10 @@ class ComposerMediaQueueTest {
     }
 
     /// Stopping the app between the tap and the queue's write must lose
-    /// nothing: until the queue has the message, the saved reply still names
-    /// its text and files, so the launch sweep of staged files keeps them.
+    /// nothing: until the queue has the message, its text and files are kept
+    /// on disk, and the next launch puts them back in the composer.
     @Test
-    fun theSavedReplyKeepsTheMessageUntilTheQueueHasIt() = runBlocking {
+    fun aMessageTheQueueNeverTookIsBackInTheComposerAfterARelaunch() = runBlocking {
         val vm = makeVM()
         vm.attachFiles(listOf(tempFile("a.jpg")))
         vm.input = "caption"
@@ -157,15 +164,37 @@ class ComposerMediaQueueTest {
         while (!vm.isSending.value) yield()
         assertEquals("the composer is already clear", "", vm.input)
 
-        // What a relaunch would find at this point.
-        val relaunched = UnsentReplyStore(store.directory, store.stagingDirectory)
-        relaunched.sweepOrphans()
-        val saved = relaunched.reply(UnsentReplyStore.Place.Conversation("c1"))
-        assertEquals("caption", saved.text)
-        assertEquals(listOf("a.jpg"), saved.attachments.map { it.filename })
+        vm.input = "typed since"
+        val relaunched = relaunchedStore()
+        val again = makeVM(relaunched)
+        assertEquals("typed since\n\ncaption", again.input)
+        assertEquals(listOf("a.jpg"), again.stagedAttachments.value.map { it.filename })
         assertTrue(staged.exists())
+        // Once: it is the box's again, not a send still to be recovered.
+        assertEquals("typed since\n\ncaption", makeVM(relaunchedStore()).input)
 
         timeline.gate!!.complete(Unit)
+        sending.join()
+        assertEquals("typed since", store.reply(UnsentReplyStore.Place.Conversation("c1")).text)
+    }
+
+    /// Stopped after the queue took the message and before the composer heard:
+    /// it will be sent, so its words must not be offered for sending again.
+    @Test
+    fun aMessageTheQueueTookIsNotBackInTheComposerAfterARelaunch() = runBlocking {
+        val vm = makeVM()
+        vm.attachFiles(listOf(tempFile("a.jpg")))
+        vm.input = "caption"
+        timeline.afterStoring = CompletableDeferred()
+
+        val sending = launch { vm.send() }
+        while (timeline.queued.isEmpty()) yield()
+
+        val again = makeVM(relaunchedStore())
+        assertEquals("", again.input)
+        assertTrue(again.stagedAttachments.value.isEmpty())
+
+        timeline.afterStoring!!.complete(Unit)
         sending.join()
         assertTrue(store.reply(UnsentReplyStore.Place.Conversation("c1")).isEmpty)
     }
