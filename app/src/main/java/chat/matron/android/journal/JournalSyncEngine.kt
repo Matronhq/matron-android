@@ -1029,6 +1029,17 @@ class JournalSyncEngine(
         }
     }
 
+    /// `null` when the queue could not be read. A cancelled read is not one
+    /// of those: the pass it belongs to is over.
+    private suspend fun <T> readQueue(read: suspend () -> List<T>): List<T>? = try {
+        read()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        MatronDebug.breadcrumb("send queue could not be read: ${e.javaClass.simpleName}")
+        null
+    }
+
     private var flushRetryJob: Job? = null
 
     /// One more flush, shortly: the queue could not be read, and nothing else
@@ -1140,8 +1151,8 @@ class JournalSyncEngine(
         // A queue that cannot be read is not an empty one: with only half
         // the picture a later message could go out ahead of an earlier one.
         // Nothing is sent this pass; a flush soon after reads again.
-        val texts = runCatching { store.outboxPending() }.getOrNull()
-        val media = runCatching { store.mediaOutboxPending() }.getOrNull()
+        val texts = readQueue { store.outboxPending() }
+        val media = readQueue { store.mediaOutboxPending() }
         if (texts == null || media == null) {
             scheduleFlushRetry()
             return null
@@ -1183,7 +1194,12 @@ class JournalSyncEngine(
     private var uploadingMedia = false
     private var mediaUploadRequestedWhileBusy = false
     private var mediaUploadRetryJob: Job? = null
+    /// Passes in a row that left an upload waiting: what the retry backs off
+    /// by. Starts over once nothing is waiting, or when the user retries.
     private var mediaUploadFailures = 0
+    /// Conversations the last pass left waiting. The next one tries the
+    /// others first, so a big file on a poor link doesn't delay them again.
+    private var stalledUploadConvos: Set<String> = emptySet()
 
     /// Told when a send was queued with no connection to carry it, so the
     /// app can ask the system to wake it once there is a network.
@@ -1191,11 +1207,11 @@ class JournalSyncEngine(
     var onQueuedWithoutConnection: (() -> Unit)? = null
 
     /// Serialises queueing a message's files against [sweepMediaOutboxFiles],
-    /// which would otherwise see a file moved in before its row is written.
+    /// which would otherwise see a file copied in before its row is written.
     private val mediaQueueMutex = Mutex()
 
     /// Queue-and-send for attachments: the media twin of [sendMessage]. The
-    /// files are moved into the queue's folder and one row each is written
+    /// files go into the queue's folder and one row each is written
     /// before anything touches the network, so the message is kept across
     /// relaunches, draws as a waiting bubble, and goes out when there is a
     /// connection, in order, once (each row's id is its idempotency key on
@@ -1204,8 +1220,8 @@ class JournalSyncEngine(
     /// [caption] rides on the first attachment. Several attachments are
     /// tagged as one batch unless they carry a tag already.
     ///
-    /// Never throws for being offline. A file that can't be moved or a store
-    /// write that fails throws, with the files the caller passed put back
+    /// Never throws for being offline. A file that can't be copied or a store
+    /// write that fails throws, with the files the caller passed still
     /// where they were, so the caller can keep the message. Returns the
     /// rows' ids, in order.
     suspend fun sendMedia(
@@ -1220,18 +1236,19 @@ class JournalSyncEngine(
         val freshBatchID = if (untagged > 1) UUID.randomUUID().toString() else null
         var freshIndex = 0
         val rows = mutableListOf<MediaOutboxEntity>()
-        val moved = mutableListOf<String>()
-        // Moving the files in and writing their rows is one step that a
-        // cancelled caller cannot split: either every file is back where it
-        // was, or the rows are stored and name them. The app being stopped
-        // can split it: [sweepMediaOutboxFiles] then puts the files back.
-        mediaQueueMutex.withLock { withContext(NonCancellable) {
+        val copied = mutableListOf<String>()
+        // Copying the files in and writing their rows is one step that a
+        // cancelled caller cannot split: either every file is still the
+        // caller's, or the rows are stored and name the copies. If the app is
+        // stopped in the middle, [sweepMediaOutboxFiles] settles it.
+        // (Two contexts: leaving a dispatcher from a cancelled caller throws.)
+        mediaQueueMutex.withLock { withContext(NonCancellable) { withContext(Dispatchers.IO) {
             var stored = false
             try {
                 attachments.forEachIndexed { position, attachment ->
                     val localID = UUID.randomUUID().toString()
-                    val name = files.adopt(attachment.file, localID)
-                    moved += name
+                    val name = files.copyIn(attachment.file, localID)
+                    copied += name
                     var batch = attachment.batch
                     if (batch == null && freshBatchID != null) {
                         freshIndex += 1
@@ -1249,13 +1266,13 @@ class JournalSyncEngine(
                 }
                 store.mediaOutboxInsert(rows)
                 stored = true
-                files.settle(moved)
+                files.handedOver(copied)
             } catch (e: Throwable) {
                 // Never once the rows are stored: they name these files.
-                if (!stored) moved.forEach { runCatching { files.putBack(it) } }
+                if (!stored) copied.forEach { files.remove(it) }
                 throw e
             }
-        } }
+        } } }
         if (synchronized(lock) { liveConnection } != null) {
             scope.launch { uploadQueuedMedia() }
         } else {
@@ -1264,14 +1281,14 @@ class JournalSyncEngine(
         return rows.map { it.localID }
     }
 
-    /// Settles what a crash left in the queue's folder: a file moved in
-    /// whose row was never written goes back where it came from, and one no
-    /// row names is deleted. Safe at any time.
+    /// Settles what a crash left in the queue's folder: a file no row names
+    /// is deleted, and so is the original of one whose row was written just
+    /// before (its reply is queued). Safe at any time.
     suspend fun sweepMediaOutboxFiles() {
         val files = store.mediaOutboxFiles ?: return
         mediaQueueMutex.withLock {
             val kept = runCatching { store.mediaOutboxFileNames() }.getOrNull() ?: return
-            files.settleAll(kept)
+            files.settle(kept)
         }
     }
 
@@ -1316,14 +1333,16 @@ class JournalSyncEngine(
         val upload = mediaUploader ?: return
         val files = store.mediaOutboxFiles ?: return
         val waiting = mutableSetOf<String>()
+        val stalled = synchronized(lock) { stalledUploadConvos }
         while (synchronized(lock) { liveConnection } != null) {
-            val rows = runCatching { store.mediaOutboxPending() }.getOrNull()
+            val rows = readQueue { store.mediaOutboxPending() }
             if (rows == null) {
                 // The queue could not be read: not the same as empty.
                 scheduleMediaUploadRetry()
                 return
             }
-            val next = rows.firstOrNull { it.blobRef == null && it.convoID !in waiting } ?: break
+            val left = rows.filter { it.blobRef == null && it.convoID !in waiting }
+            val next = left.firstOrNull { it.convoID !in stalled } ?: left.firstOrNull() ?: break
             val file = files.file(next.file)
             try {
                 val blobRef = upload(file, next.contentType)
@@ -1331,7 +1350,6 @@ class JournalSyncEngine(
                 val row = runCatching { store.mediaOutboxRow(next.localID) }.getOrNull()
                 if (row == null || row.state != OutboxEntity.STATE_QUEUED) continue
                 store.mediaOutboxSetBlobRef(next.localID, blobRef)
-                synchronized(lock) { mediaUploadFailures = 0 }
                 scope.launch { flushOutbox() }
             } catch (e: CancellationException) {
                 throw e
@@ -1352,6 +1370,10 @@ class JournalSyncEngine(
                 MatronDebug.breadcrumb("queued media ${next.localID} upload didn't get through, will retry: ${e.javaClass.simpleName}")
                 waiting += next.convoID
             }
+        }
+        synchronized(lock) {
+            stalledUploadConvos = waiting
+            if (waiting.isEmpty()) mediaUploadFailures = 0
         }
         if (waiting.isNotEmpty()) scheduleMediaUploadRetry()
     }

@@ -120,7 +120,7 @@ class ComposerViewModel(
         unsentReplies?.let { store ->
             // A message an earlier run was handing to the send queue when the
             // app stopped goes back in the box. One the queue had taken isn't
-            // among these: its files had moved into the queue.
+            // among these: its files had gone to the queue.
             val stranded = store.strandedSends(unsentPlace).entries.sortedByDescending { it.value.startedAt }
             val saved = stranded.fold(store.reply(unsentPlace)) { box, send -> UnsentReplyStore.merge(send.value.reply, box) }
             restoringUnsent = true
@@ -344,7 +344,7 @@ class ComposerViewModel(
         } catch (error: Throwable) {
             throw AttachmentSendFailure(underlying = error, unsent = attachments, captionDelivered = false)
         }
-        // The files have moved into the queue; this clears the empty folders.
+        // The files are the queue's now; this clears the empty folders.
         attachments.forEach { it.deleteStagedCopy() }
     }
 
