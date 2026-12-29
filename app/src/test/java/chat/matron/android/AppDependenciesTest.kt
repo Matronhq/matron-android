@@ -2,6 +2,7 @@ package chat.matron.android
 
 import androidx.test.core.app.ApplicationProvider
 import chat.matron.android.chat.MediaDiskCache
+import chat.matron.android.journal.MediaOutboxFiles
 import chat.matron.android.journal.db.MatronDatabase
 import chat.matron.android.models.UserSession
 import chat.matron.android.search.SearchDatabase
@@ -152,6 +153,28 @@ class AppDependenciesTest {
         assertNotNull(deps.timelineService(next, "!room:s"))
         assertTrue(deps.hasLiveCore(next))
         Unit
+    }
+
+    /**
+     * The app was stopped while handing a reply's attachment to the send
+     * queue: that is settled by the time a chat can open and read its saved
+     * reply. Here the message was never queued, so the reply keeps its file
+     * and the queue's copy goes.
+     */
+    @Test
+    fun launch_settlesAnAttachmentStoppedOnItsWayIntoTheQueue_beforeAnyChatOpens() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val staged = File(context.noBackupFilesDir, "staged-by-a-reply/a.jpg").apply { parentFile!!.mkdirs(); writeText("bytes") }
+        val queue = MediaOutboxFiles(File(context.noBackupFilesDir, "media-outbox"))
+        val copy = queue.file(queue.copyIn(staged, "L1"))
+        assertTrue(copy.exists())
+
+        val deps = deps()
+        deps.chatService(session())
+
+        assertEquals("bytes", staged.readText())
+        assertTrue(!copy.exists())
+        assertTrue(!queue.hasUnsettledHandovers)
     }
 
     /**

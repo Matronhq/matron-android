@@ -1,5 +1,6 @@
 package chat.matron.android.chat
 
+import chat.matron.android.journal.QueuedMediaAttachment
 import chat.matron.android.models.AttachmentBatchTag
 import chat.matron.android.models.SessionStatusUpdate
 import chat.matron.android.models.SyncConnectionState
@@ -83,6 +84,19 @@ interface TimelineService {
         if (isImage) sendImage(data, filename, mimeType, caption, batch, progress)
         else sendFile(data, filename, mimeType, caption, batch, progress)
     }
+
+    /// Whether [queueMedia] is available: attachments are then kept on the
+    /// device and sent when there is a connection, instead of being uploaded
+    /// while the composer waits.
+    val queuesMedia: Boolean get() = false
+
+    /// Hands a message's attachments to the offline queue, with [caption] on
+    /// the first. Returns once they are stored (the files are taken out of
+    /// where the caller had them); the upload and the send happen later.
+    /// Throws only when they could not be stored, with the files left where
+    /// they were.
+    suspend fun queueMedia(attachments: List<QueuedMediaAttachment>, caption: String?): Unit =
+        throw UnsupportedOperationException("this timeline has no media queue")
 
     /// Retries a pending/failed own-message (the timeline's tap-to-retry
     /// affordance). [itemID] is the timeline item's id. Implementations

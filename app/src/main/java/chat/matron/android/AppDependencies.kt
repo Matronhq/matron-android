@@ -234,6 +234,9 @@ class AppDependencies(
     /** Every reply box's unsent text and files, kept on disk until sent. */
     val unsentReplies: UnsentReplyStore
 
+    /** Where photos, files and voice notes waiting to be sent are kept. */
+    private val mediaOutboxFiles: chat.matron.android.journal.MediaOutboxFiles
+
     /** Foreground haptics singleton. No-op on devices without a vibrator. */
     val haptics: Haptics = SystemHaptics(context)
 
@@ -289,6 +292,12 @@ class AppDependencies(
          * the previous user's rows after the wipe.
          */
         var backfillJob: Job? = null,
+        /**
+         * The launch sweep of the queued attachments' folder. The folder is
+         * shared by every sign-in, so sign-out waits for it: a late one would
+         * delete a file the next account had just queued.
+         */
+        val mediaSweepJob: Job? = null,
         /** Invite links waiting to be shown once; in memory only. */
         val inviteLinks: chat.matron.android.journal.RevealedInviteLinks =
             chat.matron.android.journal.RevealedInviteLinks(CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)),
@@ -366,6 +375,9 @@ class AppDependencies(
         // Copies left by a crash between staging and saving, before any
         // reply box exists. The old cache location held nothing worth keeping.
         unsentReplies.sweepOrphans()
+        // Queued attachments live in a folder of their own, so the sweep
+        // above (staged files no reply box names) can never take one.
+        mediaOutboxFiles = chat.matron.android.journal.MediaOutboxFiles(File(context.noBackupFilesDir, "media-outbox"))
         runCatching { File(context.cacheDir, "attachments").deleteRecursively() }
     }
 
@@ -527,7 +539,11 @@ class AppDependencies(
         // The file-backed factory closes the store-open interval on first open.
         if (live && dbFile != null) LaunchTimeline.shared.beginStoreOpen()
         val db = if (dbFile != null) journalDatabaseFactory(context, dbFile) else MatronDatabase.inMemory(context)
-        val store = JournalStore(db = db, ownSender = "user:${session.userID}")
+        val store = JournalStore(
+            db = db, ownSender = "user:${session.userID}",
+            // Queued attachments' files. An inert stack queues nothing.
+            mediaOutboxFiles = if (live) mediaOutboxFiles else null,
+        )
         val search = if (live) this.search else null
         val engine = JournalSyncEngine(
             api = api,
@@ -545,7 +561,22 @@ class AppDependencies(
             syncScope = SyncScope.stored(preferences),
             stats = if (live) syncStats else null,
             isAppInFront = { chat.matron.android.sync.MainAppVisibility.isStarted },
+            mediaUploader = { file, contentType -> api.uploadMedia(file, contentType, null) },
         )
+        if (live) {
+            // Something was sent with no connection: ask the system to wake
+            // the app once there is a network, so it leaves the phone even if
+            // the app is closed by then.
+            engine.onQueuedWithoutConnection = {
+                runCatching { chat.matron.android.sync.OutboxCatchUpWorker.flushWhenOnline(context) }
+            }
+        }
+        // Files a crash left in the queue's folder. One it stopped while
+        // handing over has to be settled before a composer reads its saved
+        // reply, or it would offer a queued message again, so then (only
+        // then) this is waited for.
+        val mediaSweepJob = if (live) appScope.launch { runCatching { engine.sweepMediaOutboxFiles() } } else null
+        if (live && mediaOutboxFiles.hasUnsettledHandovers) runBlocking { mediaSweepJob?.join() }
         val maintenance = JournalMaintenance(
             store = store,
             search = search,
@@ -592,7 +623,7 @@ class AppDependencies(
         val core = JournalCore(
             api, db, dbFile, store, engine, maintenance, itemsSync, missionsSync, memoriesSync,
             pinsSync = pinsSync, coordinatorSync = coordinatorSync, notifySettings = notifySettings,
-            revocation = revocation, userID = session.userID,
+            mediaSweepJob = mediaSweepJob, revocation = revocation, userID = session.userID,
         )
         // The account lock: every answer and the socket say whether it holds.
         api.accountLock = accountLock
@@ -858,6 +889,11 @@ class AppDependencies(
             withTimeoutOrNull(10_000) {
                 while (engine.hasPendingOutbox()) delay(500)
             }
+            // A queued photo or voice note has to upload first: give it
+            // longer than text, still well inside a worker's allowance.
+            withTimeoutOrNull(120_000) {
+                while (engine.hasPendingMediaOutbox()) delay(500)
+            }
             if (startedHere && !isAppVisible()) engine.endSync()
         } finally {
             // The process may be stopped as soon as the worker returns, a
@@ -867,7 +903,10 @@ class AppDependencies(
     }
 
     /** Whether the session's offline outbox still holds unsent messages (the share screen waits on it). */
-    suspend fun hasPendingOutbox(session: UserSession): Boolean = core(session).engine.hasPendingOutbox()
+    suspend fun hasPendingOutbox(session: UserSession): Boolean = core(session).engine.hasPendingTextOutbox()
+
+    /** Whether a queued photo, file or voice note is still to be sent. */
+    suspend fun hasPendingMediaOutbox(session: UserSession): Boolean = core(session).engine.hasPendingMediaOutbox()
 
     fun chatService(session: UserSession): ChatService {
         val core = core(session)
@@ -1394,6 +1433,8 @@ class AppDependencies(
                 // after the search wipe below.
                 core.backfillJob?.cancel()
                 core.backfillJob?.join()
+                core.mediaSweepJob?.cancel()
+                core.mediaSweepJob?.join()
                 // Stop the sweeper too, and WAIT for a pass already running:
                 // one suspended in `search.removeAll` would otherwise resume
                 // after the wipe below and stamp `maintenance_last_run` on an
@@ -1468,6 +1509,8 @@ class AppDependencies(
         }
         // Unsent replies belong to the account: their text and staged files go.
         unsentReplies.wipeAll()
+        // So do attachments still waiting to be sent.
+        runCatching { mediaOutboxFiles.removeAll() }
         // The key belongs to the session: the next one registers a new key,
         // and the last account's notifications leave the shade.
         runCatching { pushNotifier.endSession { pushGeneration += 1 } }

@@ -10,7 +10,9 @@ import chat.matron.android.journal.JournalEventType
 import chat.matron.android.journal.JournalStore
 import chat.matron.android.journal.JournalSyncEngine
 import chat.matron.android.journal.JournalSyncError
+import chat.matron.android.journal.db.MediaOutboxEntity
 import chat.matron.android.journal.db.OutboxEntity
+import chat.matron.android.journal.QueuedMediaAttachment
 import chat.matron.android.journal.MediaKind
 import chat.matron.android.journal.previewText
 import chat.matron.android.journal.ToolStreamUpdate
@@ -122,6 +124,10 @@ class JournalTimelineService(
         /// first) — the durable replacement for the old in-memory echo array.
         private var outboxRowsList: List<OutboxEntity> = emptyList()
 
+        /// Latest queued and failed attachments for this conversation, oldest
+        /// first: the media twin of [outboxRowsList].
+        private var mediaRowsList: List<MediaOutboxEntity> = emptyList()
+
         /// Rows hidden at render time because a reconcile pass already saw
         /// their confirming own-text journal row (the store's DB delete lands
         /// a beat later; without this the delivered message and its echo would
@@ -220,7 +226,39 @@ class JournalTimelineService(
         /// dropped so the set can't grow unbounded.
         fun setOutbox(rows: List<OutboxEntity>) = synchronized(lock) {
             outboxRowsList = rows
-            suppressedSendIDs.retainAll(rows.map { it.localID }.toSet())
+            pruneSuppressed()
+        }
+
+        fun setMediaOutbox(rows: List<MediaOutboxEntity>) = synchronized(lock) {
+            mediaRowsList = rows
+            pruneSuppressed()
+        }
+
+        private fun pruneSuppressed() {
+            suppressedSendIDs.retainAll((outboxRowsList.map { it.localID } + mediaRowsList.map { it.localID }).toSet())
+        }
+
+        /// The queued attachments `emit()` renders: every row whose
+        /// confirming journal row hasn't been seen yet.
+        fun visibleMediaSends(): List<MediaOutboxEntity> = synchronized(lock) {
+            mediaRowsList.filter { !suppressedSendIDs.contains(it.localID) }
+        }
+
+        /// Bubble state for one queued attachment. Being offline is waiting,
+        /// never failed; only a refusal fails. On a live socket it is on its
+        /// way (uploading, or written and not yet confirmed).
+        fun sendState(row: MediaOutboxEntity): TimelineSendState = synchronized(lock) {
+            if (row.state == OutboxEntity.STATE_FAILED) {
+                return TimelineSendState.Failed(row.lastError?.takeIf { it.isNotBlank() } ?: "Not delivered")
+            }
+            when (syncState) {
+                is SyncConnectionState.Offline -> TimelineSendState.Queued
+                // No socket yet: only something already written to an
+                // earlier one is on its way.
+                is SyncConnectionState.Connecting ->
+                    if (row.attempts > 0) TimelineSendState.Sending else TimelineSendState.Queued
+                is SyncConnectionState.CatchingUp, is SyncConnectionState.Running -> TimelineSendState.Sending
+            }
         }
 
         fun setSyncState(state: SyncConnectionState) = synchronized(lock) { syncState = state }
@@ -409,6 +447,18 @@ class JournalTimelineService(
                         if (match != null) suppressedSendIDs.add(match.localID)
                     }
                 }
+                // The same for a queued attachment, matched by the upload its
+                // own file or image row carries.
+                if (event.seq > newSeqFloor && event.sender == ownSender &&
+                    (event.type == JournalEventType.FILE || event.type == JournalEventType.IMAGE)
+                ) {
+                    val blobRef = event.payload.stringOrNull("blob_ref")
+                    if (blobRef != null) {
+                        mediaRowsList.firstOrNull {
+                            !suppressedSendIDs.contains(it.localID) && it.blobRef == blobRef && it.attempts > 0
+                        }?.let { suppressedSendIDs.add(it.localID) }
+                    }
+                }
                 lastReconciledSeq = maxOf(lastReconciledSeq, event.seq)
             }
             val cutoff = Instant.now().minusMillis(staleness.inWholeMilliseconds)
@@ -454,8 +504,13 @@ class JournalTimelineService(
                     )
                 )
             }
-            for (row in overlay.visibleSends()) {
-                items.add(
+            // Pending sends, text and attachments, in the order they were
+            // made (an attachment first when both carry the same time).
+            val pending = overlay.visibleMediaSends().map { row ->
+                Triple(row.createdAt, 0, pendingMediaItem(row, overlay.sendState(row)))
+            } + overlay.visibleSends().map { row ->
+                Triple(
+                    row.createdAt, 1,
                     TimelineItem(
                         id = "echo:${row.localID}",
                         sender = ownSender,
@@ -463,9 +518,10 @@ class JournalTimelineService(
                         kind = TimelineItem.Kind.Text(row.body, null),
                         isOwn = true,
                         sendState = overlay.sendState(row),
-                    )
+                    ),
                 )
             }
+            pending.sortedWith(compareBy({ it.first }, { it.second })).forEach { items.add(it.third) }
             // Activity indicator sits below every other row, dated to the last
             // row's timestamp so it stays in that row's day bucket.
             overlay.activitySnapshot()?.let { current ->
@@ -532,6 +588,12 @@ class JournalTimelineService(
                 signal()
             }
         }
+        val mediaOutboxJob = launch {
+            store.mediaOutboxFlow(convoID).collect { rows ->
+                overlay.setMediaOutbox(rows)
+                signal()
+            }
+        }
         // Connection state drives the queued ("waiting to send") vs sending
         // glyph on pending sends.
         val onlineJob = launch {
@@ -557,6 +619,7 @@ class JournalTimelineService(
             activityJob.cancel()
             toolStreamJob.cancel()
             outboxJob.cancel()
+            mediaOutboxJob.cancel()
             onlineJob.cancel()
             sweepJob.cancel()
             emitJob.cancel()
@@ -580,6 +643,40 @@ class JournalTimelineService(
         // offline is not an error any more — only a store write failure
         // throws, so the composer can keep the user's text.
         engine.sendMessage(convoID, body, UUID.randomUUID().toString())
+    }
+
+    /// The bubble of a queued attachment: drawn from the queue's own copy of
+    /// the file until the journal's row replaces it.
+    private fun pendingMediaItem(row: MediaOutboxEntity, state: TimelineSendState): TimelineItem {
+        val kind = if (row.isImage) {
+            TimelineItem.Kind.Image(
+                url = store.mediaOutboxFiles?.file(row.file)?.toURI()?.toString(),
+                caption = row.caption, sizeBytes = row.size, name = row.name,
+            )
+        } else {
+            // No URL: there is nothing to download, and nothing to open yet.
+            TimelineItem.Kind.File(
+                url = null, filename = row.name, caption = row.caption, sizeBytes = row.size,
+                mime = row.contentType,
+            )
+        }
+        return TimelineItem(
+            id = "echo:${row.localID}",
+            sender = ownSender,
+            timestamp = row.created,
+            kind = kind,
+            isOwn = true,
+            sendState = state,
+            voiceNote = if (row.isVoiceNote) VoiceNoteTranscript.None else null,
+        )
+    }
+
+    override val queuesMedia: Boolean get() = store.mediaOutboxFiles != null
+
+    /// Queue-and-send: the files are kept on the device and go out when
+    /// there is a connection. Never throws for being offline.
+    override suspend fun queueMedia(attachments: List<QueuedMediaAttachment>, caption: String?) {
+        engine.sendMedia(convoID, attachments, caption)
     }
 
     /// Tap-to-retry on a pending/failed own-message: requeues a failed outbox

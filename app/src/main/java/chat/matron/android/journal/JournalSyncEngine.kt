@@ -1,7 +1,9 @@
 package chat.matron.android.journal
 
 import chat.matron.android.events.CoordinatorMarkerEvent
+import chat.matron.android.journal.db.MediaOutboxEntity
 import chat.matron.android.journal.db.OutboxEntity
+import chat.matron.android.models.AttachmentBatchTag
 import chat.matron.android.models.MatronDebug
 import chat.matron.android.models.SessionStatusUpdate
 import chat.matron.android.events.ItemMarkerEvent
@@ -13,6 +15,7 @@ import chat.matron.android.events.MissionMarkerEvent
 import chat.matron.android.models.SyncConnectionState
 import chat.matron.android.sync.SyncService
 import chat.matron.android.viewmodels.BoxStatus
+import java.io.File
 import java.time.Instant
 import java.util.UUID
 import kotlin.coroutines.cancellation.CancellationException
@@ -39,6 +42,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -194,6 +199,12 @@ class JournalSyncEngine(
     private val isAppInFront: () -> Boolean = { true },
     /// Wall clock (ms) for the chat list's refresh pacing; tests move it.
     private val clock: () -> Long = System::currentTimeMillis,
+    /// Uploads a queued attachment's bytes and returns its blob id. `null`
+    /// in hosts that queue no media: queued rows then wait.
+    private val mediaUploader: (suspend (file: File, contentType: String) -> String)? = null,
+    /// The first wait before queued uploads are tried again after one did
+    /// not get through; doubled per failure in a row, at most a minute.
+    private val mediaUploadRetryBase: Duration = 5.seconds,
 ) : SyncService {
     private val scope = CoroutineScope(dispatcher + SupervisorJob())
     private val lock = Any()
@@ -579,6 +590,8 @@ class JournalSyncEngine(
         store.outboxInsert(localID = localID, convoID = convoID, body = body)
         if (synchronized(lock) { liveConnection } != null) {
             scope.launch { flushOutbox() }
+        } else {
+            onQueuedWithoutConnection?.invoke()
         }
     }
 
@@ -587,6 +600,10 @@ class JournalSyncEngine(
     /// kicks a flush — or, when offline, cancels any backoff sleep so the
     /// reconnect (and its connect-flush) happens now.
     suspend fun retryOutboxItem(localID: String) {
+        if (runCatching { store.mediaOutboxRow(localID) }.getOrNull() != null) {
+            retryMediaOutboxItem(localID)
+            return
+        }
         runCatching { store.outboxRequeue(localID) }
         val live = synchronized(lock) {
             sentOnThisConnection.remove(localID)
@@ -598,14 +615,31 @@ class JournalSyncEngine(
     /// Removes an unsent message the user chose to discard.
     suspend fun discardOutboxItem(localID: String) {
         runCatching { store.outboxDelete(localID) }
+        // A queued attachment's row, and its file, when that is what it is.
+        runCatching { store.mediaOutboxDelete(localID) }
         synchronized(lock) { sentOnThisConnection.remove(localID) }
+        // What waited behind it in its conversation can go now.
+        if (synchronized(lock) { liveConnection } != null) scope.launch { flushOutbox() }
     }
 
     /// Whether any queued sends are still awaiting delivery confirmation. The
     /// background catch-up worker polls this so a send-then-pocket flush can
     /// finish before it returns.
     suspend fun hasPendingOutbox(): Boolean =
+        runCatching { store.outboxPending().isNotEmpty() || store.mediaOutboxPending().isNotEmpty() }
+            .getOrDefault(false)
+
+    /// Whether any queued text message is still waiting. The share screen
+    /// waits on this alone before it closes: its own attachments are sent
+    /// directly, and an attachment queued earlier keeps its place in the
+    /// queue and uploads on the next run rather than holding the screen.
+    suspend fun hasPendingTextOutbox(): Boolean =
         runCatching { store.outboxPending().isNotEmpty() }.getOrDefault(false)
+
+    /// Whether any queued attachment is still waiting (uploads take longer
+    /// than text, so the background catch-up gives them more time).
+    suspend fun hasPendingMediaOutbox(): Boolean =
+        runCatching { store.mediaOutboxPending().isNotEmpty() }.getOrDefault(false)
 
     /// A post-hello `{op:'error', ref:'send'}` frame: the server REJECTED a
     /// send op (validation), so retrying it unchanged can never succeed — flip
@@ -625,8 +659,22 @@ class JournalSyncEngine(
             val localID = synchronized(lock) {
                 if (sendOrderThisConnection.isEmpty()) null else sendOrderThisConnection.removeAt(0)
             } ?: return
-            if (synchronized(lock) { mediaSendsThisConnection.remove(localID) != null }) {
-                // The rejected op was a media send: consume the rejection here.
+            val wasMedia = synchronized(lock) { mediaSendsThisConnection.remove(localID) != null }
+            // A queued attachment has a row to fail, like a text send. A row
+            // that has already failed is the rejection of a second write of
+            // it (a retry on this connection): absorbed, as for text.
+            val media = runCatching { store.mediaOutboxRow(localID) }.getOrNull()
+            if (media != null) {
+                MatronDebug.breadcrumb("server rejected queued media send $localID: $code ${detail ?: ""}")
+                if (media.state == OutboxEntity.STATE_QUEUED) {
+                    runCatching { store.mediaOutboxMarkFailed(localID, detail ?: code) }
+                    synchronized(lock) { sentOnThisConnection.remove(localID) }
+                    scope.launch { flushOutbox() }
+                }
+                return
+            }
+            if (wasMedia) {
+                // The rejected op was a direct media send: consume the rejection here.
                 // There's no durable row to flip — the upload path surfaced any
                 // synchronous error, and an async rejection is lost (as on iOS).
                 MatronDebug.breadcrumb("server rejected media send $localID: $code ${detail ?: ""}")
@@ -674,14 +722,55 @@ class JournalSyncEngine(
                 return
             }
             flushingOutbox = true
+            flushRequestedWhileBusy = false
+            flushRetryJob?.cancel()
+            flushRetryJob = null
         }
+        var released = false
         try {
-            do {
-                synchronized(lock) { flushRequestedWhileBusy = false }
+            while (!released) {
                 drainOutbox()
-            } while (synchronized(lock) { flushRequestedWhileBusy })
+                // Asked and let go in one step: a request that comes between
+                // the two would be noted for a flush that is already over.
+                synchronized(lock) {
+                    if (flushRequestedWhileBusy) {
+                        flushRequestedWhileBusy = false
+                    } else {
+                        flushingOutbox = false
+                        released = true
+                    }
+                }
+            }
         } finally {
-            synchronized(lock) { flushingOutbox = false }
+            if (!released) synchronized(lock) { flushingOutbox = false }
+        }
+    }
+
+    /// `null` when the queue could not be read. A cancelled read is not one
+    /// of those: the pass it belongs to is over.
+    private suspend fun <T> readQueue(read: suspend () -> List<T>): List<T>? = try {
+        read()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        MatronDebug.breadcrumb("send queue could not be read: ${e.javaClass.simpleName}")
+        null
+    }
+
+    private var flushRetryJob: Job? = null
+
+    /// One more flush, shortly: the queue could not be read, and nothing else
+    /// is coming to ask for it.
+    private fun scheduleFlushRetry() {
+        synchronized(lock) {
+            if (flushRetryJob != null) return
+            flushRetryJob = scope.launch {
+                delay(mediaUploadRetryBase)
+                // Not this job any more once it runs: the flush cancels the
+                // pending retry, and must not cancel itself.
+                synchronized(lock) { flushRetryJob = null }
+                flushOutbox()
+            }
         }
     }
 
@@ -695,32 +784,349 @@ class JournalSyncEngine(
     private suspend fun drainOutbox() {
         while (true) {
             val connection = synchronized(lock) { liveConnection } ?: return
-            val rows = runCatching { store.outboxPending() }.getOrDefault(emptyList())
-            val next = rows.firstOrNull {
-                synchronized(lock) { !sentOnThisConnection.contains(it.localID) }
-            } ?: return
-            // If the mark can't be persisted, don't send: confirmation-delete
-            // and echo suppression only match rows with attempts > 0, so a
-            // send that goes out unmarked leaves a permanent ghost "queued"
-            // echo beside the delivered message. The row stays queued for a
-            // later flush instead (bugbot "Silent markAttempt breaks
-            // confirmation").
-            if (runCatching { store.outboxMarkAttempt(next.localID) }.isFailure) {
-                MatronDebug.breadcrumb("outbox flush stopped — markAttempt write failed for ${next.localID}")
+            when (val next = nextQueuedSend() ?: return) {
+                is QueuedSend.Text -> {
+                    val row = next.row
+                    // If the mark can't be persisted, don't send: confirmation-delete
+                    // and echo suppression only match rows with attempts > 0, so a
+                    // send that goes out unmarked leaves a permanent ghost "queued"
+                    // echo beside the delivered message. The row stays queued for a
+                    // later flush instead (bugbot "Silent markAttempt breaks
+                    // confirmation").
+                    if (runCatching { store.outboxMarkAttempt(row.localID) }.isFailure) {
+                        MatronDebug.breadcrumb("outbox flush stopped — markAttempt write failed for ${row.localID}")
+                        return
+                    }
+                    try {
+                        connection.send(ClientOp.Send(row.convoID, row.body, row.localID))
+                        synchronized(lock) {
+                            sentOnThisConnection.add(row.localID)
+                            sendOrderThisConnection.add(row.localID)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        MatronDebug.breadcrumb("outbox flush stopped — socket write failed: $e")
+                        return
+                    }
+                }
+                is QueuedSend.Media -> {
+                    val row = next.row
+                    // Marked before the write, for the same reason as text:
+                    // only an attempted row is confirmed by its journal frame.
+                    if (runCatching { store.mediaOutboxMarkAttempt(row.localID) }.isFailure) {
+                        MatronDebug.breadcrumb("outbox flush stopped — markAttempt write failed for media ${row.localID}")
+                        return
+                    }
+                    try {
+                        connection.send(
+                            ClientOp.SendMedia(
+                                convoID = row.convoID,
+                                type = if (row.isImage) MediaKind.IMAGE else MediaKind.FILE,
+                                blobRef = next.blobRef, name = row.name, contentType = row.contentType,
+                                size = row.size.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                                caption = row.caption, batch = row.batch(), localID = row.localID,
+                            )
+                        )
+                        synchronized(lock) {
+                            sentOnThisConnection.add(row.localID)
+                            // Its rejection-FIFO slot, as for any media send.
+                            mediaSendsThisConnection[row.localID] = next.blobRef
+                            sendOrderThisConnection.add(row.localID)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        MatronDebug.breadcrumb("outbox flush stopped — socket write of media failed: $e")
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: Offline media outbox
+
+    private sealed interface QueuedSend {
+        data class Text(val row: OutboxEntity) : QueuedSend
+        data class Media(val row: MediaOutboxEntity, val blobRef: String) : QueuedSend
+    }
+
+    private fun MediaOutboxEntity.batch(): AttachmentBatchTag? =
+        if (batchID != null && batchIndex != null && batchTotal != null) {
+            AttachmentBatchTag(id = batchID, index = batchIndex, total = batchTotal)
+        } else {
+            null
+        }
+
+    /// The oldest queued row, text or attachment, not yet written to this
+    /// connection. An attachment still waiting for its upload holds back
+    /// everything queued after it in the same conversation, so a message
+    /// typed after a voice note never arrives ahead of it; other
+    /// conversations are not held. A failed row holds nothing.
+    private suspend fun nextQueuedSend(): QueuedSend? {
+        // A queue that cannot be read is not an empty one: with only half
+        // the picture a later message could go out ahead of an earlier one.
+        // Nothing is sent this pass; a flush soon after reads again.
+        val texts = readQueue { store.outboxPending() }
+        val media = readQueue { store.mediaOutboxPending() }
+        if (texts == null || media == null) {
+            scheduleFlushRetry()
+            return null
+        }
+        val sent = synchronized(lock) { sentOnThisConnection.toSet() }
+        var t = 0
+        var m = 0
+        val held = mutableSetOf<String>()
+        while (true) {
+            val nextText = texts.getOrNull(t)
+            val nextMedia = media.getOrNull(m)
+            val takesMedia = when {
+                nextMedia != null && nextText != null -> nextMedia.createdAt <= nextText.createdAt
+                nextMedia != null -> true
+                nextText != null -> false
+                else -> return null
+            }
+            if (takesMedia) {
+                val row = nextMedia!!
+                m += 1
+                if (row.localID in sent || row.convoID in held) continue
+                val blobRef = row.blobRef
+                if (blobRef == null) {
+                    held += row.convoID
+                    continue
+                }
+                return QueuedSend.Media(row, blobRef)
+            } else {
+                val row = nextText!!
+                t += 1
+                if (row.localID in sent || row.convoID in held) continue
+                return QueuedSend.Text(row)
+            }
+        }
+    }
+
+    /// Single-flight latch for [uploadQueuedMedia], and its re-run flag, as
+    /// for [flushOutbox]. Guarded by `lock`.
+    private var uploadingMedia = false
+    private var mediaUploadRequestedWhileBusy = false
+    private var mediaUploadRetryJob: Job? = null
+    /// Passes in a row that left an upload waiting: what the retry backs off
+    /// by. Starts over once nothing is waiting, or when the user retries.
+    private var mediaUploadFailures = 0
+    /// Conversations the last pass left waiting. The next one tries the
+    /// others first, so a big file on a poor link doesn't delay them again.
+    private var stalledUploadConvos: Set<String> = emptySet()
+
+    /// Told when a send was queued with no connection to carry it, so the
+    /// app can ask the system to wake it once there is a network.
+    @Volatile
+    var onQueuedWithoutConnection: (() -> Unit)? = null
+
+    /// Serialises queueing a message's files against [sweepMediaOutboxFiles],
+    /// which would otherwise see a file copied in before its row is written.
+    private val mediaQueueMutex = Mutex()
+
+    /// Queue-and-send for attachments: the media twin of [sendMessage]. The
+    /// files go into the queue's folder and one row each is written
+    /// before anything touches the network, so the message is kept across
+    /// relaunches, draws as a waiting bubble, and goes out when there is a
+    /// connection, in order, once (each row's id is its idempotency key on
+    /// every attempt).
+    ///
+    /// [caption] rides on the first attachment. Several attachments are
+    /// tagged as one batch unless they carry a tag already.
+    ///
+    /// Never throws for being offline. A file that can't be copied or a store
+    /// write that fails throws, with the files the caller passed still
+    /// where they were, so the caller can keep the message. Returns the
+    /// rows' ids, in order.
+    suspend fun sendMedia(
+        convoID: String,
+        attachments: List<QueuedMediaAttachment>,
+        caption: String?,
+        now: Long = clock(),
+    ): List<String> {
+        if (attachments.isEmpty()) return emptyList()
+        val files = store.mediaOutboxFiles ?: throw IllegalStateException("This store keeps no queued media.")
+        val untagged = attachments.count { it.batch == null }
+        val freshBatchID = if (untagged > 1) UUID.randomUUID().toString() else null
+        var freshIndex = 0
+        val rows = mutableListOf<MediaOutboxEntity>()
+        val copied = mutableListOf<String>()
+        // Copying the files in and writing their rows is one step that a
+        // cancelled caller cannot split: either every file is still the
+        // caller's, or the rows are stored and name the copies. If the app is
+        // stopped in the middle, [sweepMediaOutboxFiles] settles it.
+        // (Two contexts: leaving a dispatcher from a cancelled caller throws.)
+        mediaQueueMutex.withLock { withContext(NonCancellable) { withContext(Dispatchers.IO) {
+            var stored = false
+            try {
+                attachments.forEachIndexed { position, attachment ->
+                    val localID = UUID.randomUUID().toString()
+                    val name = files.copyIn(attachment.file, localID)
+                    copied += name
+                    var batch = attachment.batch
+                    if (batch == null && freshBatchID != null) {
+                        freshIndex += 1
+                        batch = AttachmentBatchTag(id = freshBatchID, index = freshIndex, total = untagged)
+                    }
+                    rows += MediaOutboxEntity(
+                        localID = localID, convoID = convoID, createdAt = now, position = position,
+                        file = name, type = if (attachment.isImage) MediaKind.IMAGE.wire else MediaKind.FILE.wire,
+                        name = attachment.name, contentType = attachment.contentType,
+                        size = files.file(name).length(),
+                        caption = if (position == 0) caption?.takeIf { it.isNotEmpty() } else null,
+                        batchID = batch?.id, batchIndex = batch?.index, batchTotal = batch?.total,
+                        blobRef = null, state = OutboxEntity.STATE_QUEUED, attempts = 0, lastError = null,
+                    )
+                }
+                store.mediaOutboxInsert(rows)
+                stored = true
+                files.handedOver(copied)
+            } catch (e: Throwable) {
+                // Never once the rows are stored: they name these files.
+                if (!stored) copied.forEach { files.remove(it) }
+                throw e
+            }
+        } } }
+        if (synchronized(lock) { liveConnection } != null) {
+            scope.launch { uploadQueuedMedia() }
+        } else {
+            onQueuedWithoutConnection?.invoke()
+        }
+        return rows.map { it.localID }
+    }
+
+    /// Settles what a crash left in the queue's folder: a file no row names
+    /// is deleted, and so is the original of one whose row was written just
+    /// before (its reply is queued). Safe at any time.
+    suspend fun sweepMediaOutboxFiles() {
+        val files = store.mediaOutboxFiles ?: return
+        mediaQueueMutex.withLock {
+            val kept = runCatching { store.mediaOutboxFileNames() }.getOrNull() ?: return
+            files.settle(kept)
+        }
+    }
+
+    /// Uploads every queued attachment that has no upload yet, oldest first,
+    /// then lets the flush send them. One that the server refuses (too
+    /// large, over quota) fails with Retry; anything else (no route, a
+    /// timeout, a server error) leaves it queued and tries again later.
+    private suspend fun uploadQueuedMedia() {
+        synchronized(lock) {
+            if (uploadingMedia) {
+                mediaUploadRequestedWhileBusy = true
                 return
             }
-            try {
-                connection.send(ClientOp.Send(next.convoID, next.body, next.localID))
+            uploadingMedia = true
+            mediaUploadRequestedWhileBusy = false
+            mediaUploadRetryJob?.cancel()
+            mediaUploadRetryJob = null
+        }
+        var released = false
+        try {
+            while (!released) {
+                uploadQueuedMediaPass()
+                // In one step, as in [flushOutbox].
                 synchronized(lock) {
-                    sentOnThisConnection.add(next.localID)
-                    sendOrderThisConnection.add(next.localID)
+                    if (mediaUploadRequestedWhileBusy) {
+                        mediaUploadRequestedWhileBusy = false
+                    } else {
+                        uploadingMedia = false
+                        released = true
+                    }
                 }
+            }
+        } finally {
+            if (!released) synchronized(lock) { uploadingMedia = false }
+        }
+    }
+
+    /// One upload at a time. One that doesn't get through holds back only its
+    /// own conversation: the pass goes on to the others, and comes back to it
+    /// after a wait.
+    private suspend fun uploadQueuedMediaPass() {
+        val upload = mediaUploader ?: return
+        val files = store.mediaOutboxFiles ?: return
+        val waiting = mutableSetOf<String>()
+        val stalled = synchronized(lock) { stalledUploadConvos }
+        while (synchronized(lock) { liveConnection } != null) {
+            val rows = readQueue { store.mediaOutboxPending() }
+            if (rows == null) {
+                // The queue could not be read: not the same as empty.
+                scheduleMediaUploadRetry()
+                return
+            }
+            val left = rows.filter { it.blobRef == null && it.convoID !in waiting }
+            val next = left.firstOrNull { it.convoID !in stalled } ?: left.firstOrNull() ?: break
+            val file = files.file(next.file)
+            try {
+                val blobRef = upload(file, next.contentType)
+                // Discarded, or signed out, while it uploaded: nothing to record.
+                val row = runCatching { store.mediaOutboxRow(next.localID) }.getOrNull()
+                if (row == null || row.state != OutboxEntity.STATE_QUEUED) continue
+                store.mediaOutboxSetBlobRef(next.localID, blobRef)
+                scope.launch { flushOutbox() }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                MatronDebug.breadcrumb("outbox flush stopped — socket write failed: $e")
-                return
+                val fileGone = !file.exists()
+                if (fileGone || isRefusedUpload(e)) {
+                    val reason = if (fileGone) "The file is no longer on this device" else (e.message ?: e.toString())
+                    MatronDebug.breadcrumb("queued media ${next.localID} failed: ${e.javaClass.simpleName}")
+                    if (runCatching { store.mediaOutboxMarkFailed(next.localID, reason) }.isFailure) {
+                        // Still queued: come back to it rather than spin on it.
+                        scheduleMediaUploadRetry()
+                        return
+                    }
+                    // It no longer holds back what was queued after it.
+                    scope.launch { flushOutbox() }
+                    continue
+                }
+                MatronDebug.breadcrumb("queued media ${next.localID} upload didn't get through, will retry: ${e.javaClass.simpleName}")
+                waiting += next.convoID
             }
+        }
+        synchronized(lock) {
+            stalledUploadConvos = waiting
+            if (waiting.isEmpty()) mediaUploadFailures = 0
+        }
+        if (waiting.isNotEmpty()) scheduleMediaUploadRetry()
+    }
+
+    private fun scheduleMediaUploadRetry() {
+        synchronized(lock) {
+            mediaUploadFailures += 1
+            val doublings = min(mediaUploadFailures - 1, 4)
+            val wait = minOf(mediaUploadRetryBase * (1 shl doublings), 60.seconds)
+            mediaUploadRetryJob?.cancel()
+            mediaUploadRetryJob = scope.launch {
+                delay(wait)
+                // Not this job any more once it runs: the upload pass cancels
+                // the pending retry, and must not cancel itself.
+                synchronized(lock) { mediaUploadRetryJob = null }
+                uploadQueuedMedia()
+            }
+        }
+    }
+
+    /// The user's retry of a failed (or waiting) queued attachment.
+    private suspend fun retryMediaOutboxItem(localID: String) {
+        runCatching { store.mediaOutboxRequeue(localID) }
+        val live = synchronized(lock) {
+            sentOnThisConnection.remove(localID)
+            mediaUploadFailures = 0
+            liveConnection != null
+        }
+        if (live) {
+            scope.launch {
+                uploadQueuedMedia()
+                flushOutbox()
+            }
+        } else {
+            onQueuedWithoutConnection?.invoke()
+            nudge()
         }
     }
 
@@ -1685,6 +2091,10 @@ class JournalSyncEngine(
                     pendingAutoOpen.clear()
                 }
                 scope.launch { flushOutbox() }
+                // Queued attachments not uploaded yet start now; the ones
+                // already uploaded go out with the flush above.
+                synchronized(lock) { mediaUploadFailures = 0 }
+                scope.launch { uploadQueuedMedia() }
                 // Behind the head: the backlog replay is about to stream in.
                 // Surface CatchingUp (hosts render "Loading messages…") and
                 // batch the replay below instead of committing per frame.
@@ -2137,5 +2547,20 @@ class JournalSyncEngine(
                 search.index(event.convoID, event.seq.toString(), event.sender, event.ts, body)
             }
         }
+    }
+}
+
+/// Whether an upload error is the server's refusal of this file, which sending
+/// again unchanged can't fix, rather than a connection that didn't carry it.
+internal fun isRefusedUpload(error: Throwable): Boolean {
+    val api = error as? JournalApiError ?: return false
+    return when (api) {
+        is JournalApiError.Http -> api.status in 400..499 && api.status != 408 && api.status != 429
+        is JournalApiError.Transport, JournalApiError.RateLimited, is JournalApiError.LockedOut,
+        JournalApiError.Unauthenticated -> false
+        // The whole account is locked: nothing is wrong with the file. It
+        // waits and uploads once the lock is cleared.
+        is JournalApiError.AccountLocked -> false
+        else -> true
     }
 }
