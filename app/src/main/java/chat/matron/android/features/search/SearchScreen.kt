@@ -84,12 +84,14 @@ fun SearchScreen(
     val messageHits by viewModel.messageHits.collectAsStateWithLifecycle()
     val isSearching by viewModel.isSearching.collectAsStateWithLifecycle()
     val searchFailed by viewModel.searchFailed.collectAsStateWithLifecycle()
-    val numberHit by viewModel.numberHit.collectAsStateWithLifecycle()
+
+    var query by remember { mutableStateOf(viewModel.query) }
+    val numberResult by viewModel.numberResult.collectAsStateWithLifecycle()
+    // Only the hit for the number in the field: an older answer never shows.
+    val numberHit = numberResult?.takeIf { it.asked == GoToNumberParser.parse(query) }?.hit
     // Why the number hit did not open, keyed to the hit so it leaves with it.
     var numberNote by remember(numberHit) { mutableStateOf<String?>(null) }
     var numberOpening by remember(numberHit) { mutableStateOf(false) }
-
-    var query by remember { mutableStateOf(viewModel.query) }
     val trackerResults by viewModel.trackerResults.collectAsStateWithLifecycle()
     // Only the hits for the text in the field: an older answer never shows.
     val trackerHits = if (trackerResults.query == query.trim()) trackerResults.hits else emptyList()
@@ -132,10 +134,7 @@ fun SearchScreen(
                 // Search does Go to as well: Enter on a number opens what carries it.
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = {
-                    // Only the hit for the text in the field: a search for the new
-                    // text may not have cleared the last one yet.
-                    val hit = numberHit?.takeIf { it.num == GoToNumberParser.parse(query.trim()) }
-                        ?: return@KeyboardActions
+                    val hit = numberHit ?: return@KeyboardActions
                     if (numberOpening) return@KeyboardActions
                     numberOpening = true
                     numberNote = null
