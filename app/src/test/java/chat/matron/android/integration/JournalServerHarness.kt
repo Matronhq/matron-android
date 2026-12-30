@@ -77,7 +77,7 @@ class JournalServerHarness private constructor(
             try {
                 for (user in users) {
                     runAdminCLI(nodePath, serverPath, dbPath,
-                        listOf("user", "add", user.name, "--password", user.password))
+                        listOf("user", "add", user.name), password = user.password)
                 }
                 val tokens = mutableMapOf<String, String>()
                 for (agent in agents) {
@@ -202,10 +202,13 @@ class JournalServerHarness private constructor(
 
         private fun runAdminCLI(
             nodePath: String, serverPath: String, dbPath: String, arguments: List<String>,
+            password: String? = null,
         ): String {
             val pb = ProcessBuilder(listOf(nodePath, "bin/matron-admin.js") + arguments)
             pb.directory(File(serverPath))
             pb.environment()["MATRON_DB"] = dbPath
+            // The admin CLI refuses a password among its arguments.
+            password?.let { pb.environment()["MATRON_PASSWORD"] = it }
             pb.redirectErrorStream(true)
             val proc = pb.start()
             val output = proc.inputStream.readBytes().toString(Charsets.UTF_8)
