@@ -1,6 +1,7 @@
 package chat.matron.android.push
 
 import android.annotation.SuppressLint
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -9,10 +10,12 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.service.notification.StatusBarNotification
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import chat.matron.android.MainActivity
 import chat.matron.android.R
+import kotlin.random.Random
 
 /// What one notification shows, once its box (if any) is opened.
 data class PushDisplay(
@@ -30,9 +33,11 @@ data class PushDisplay(
     /// One notification per item, else one per conversation: a second
     /// question in a chat does not replace the first, and a follow-up on
     /// the same item replaces what it follows (the journal's collapse rule).
-    val tag: String get() = itemID?.let { "item:$it" } ?: "convo:$convoID"
+    val tag: String get() = itemID?.let { ITEM_TAG + it } ?: "convo:$convoID"
 
     companion object {
+        const val ITEM_TAG = "item:"
+
         /// The fixed text for a kind, as the push relay words it for iOS.
         fun fallbackBody(kind: String): String = when (kind) {
             "attention" -> "Your agent needs you"
@@ -95,10 +100,6 @@ class PushNotifier(private val context: Context) {
         }
     }
 
-    /// Held while a notification is posted and while sign-out clears the
-    /// shade, so nothing of a signed-out account posts after the clear.
-    private val lock = Any()
-
     /// Posts [display], replacing any notification with the same tag.
     /// [stillValid] is checked under the same lock as [endSession], just
     /// before posting. Returns false when nothing was posted.
@@ -146,7 +147,7 @@ class PushNotifier(private val context: Context) {
         }
         val notification = builder.build()
         return synchronized(lock) {
-            stillValid() && runCatching { manager.notify(display.tag, NOTIFICATION_ID, notification) }.isSuccess
+            stillValid() && post(display.tag, notification)
         }
     }
 
@@ -159,22 +160,74 @@ class PushNotifier(private val context: Context) {
 
     /// Takes a conversation's notifications off the shade: it was read on
     /// another device.
-    fun cancelConversation(convoID: String) {
-        val system = context.getSystemService(NotificationManager::class.java) ?: return
-        for (n in runCatching { system.activeNotifications }.getOrNull().orEmpty()) {
-            val convo = n.notification.extras?.getString(PushNotificationActions.Key.CONVO_ID)
-            if (convo == convoID && n.id == NOTIFICATION_ID) manager.cancel(n.tag, n.id)
+    fun cancelConversation(convoID: String) = synchronized(lock) {
+        for (n in listed()) {
+            if (n.notification.extras?.getString(PushNotificationActions.Key.CONVO_ID) == convoID) cancel(n.tag)
         }
     }
 
-    fun cancel(tag: String) = manager.cancel(tag, NOTIFICATION_ID)
+    fun cancel(tag: String) = synchronized(lock) {
+        latest[tag] = GONE
+        manager.cancel(tag, NOTIFICATION_ID)
+    }
+
+    /// An item's notification on the shade; [posting] tells it from a later
+    /// one about the same item.
+    data class ShownItem(val itemID: String, val posting: Long)
+
+    fun shownItems(): List<ShownItem> = synchronized(lock) {
+        listed().filter { isLatest(it) && it.tag.startsWith(PushDisplay.ITEM_TAG) }
+            .map { ShownItem(it.tag.removePrefix(PushDisplay.ITEM_TAG), posting(it)) }
+    }
+
+    /// Takes [item]'s notification away, unless it was posted again since:
+    /// then it is a newer question on the same item.
+    fun cancelItem(item: ShownItem, stillValid: () -> Boolean = { true }) = synchronized(lock) {
+        if (stillValid() && item in shownItems()) cancel(PushDisplay.ITEM_TAG + item.itemID)
+    }
+
+    /// Gives the notifications already on the shade the number [count], which
+    /// a launcher may show on the app's icon. Silent, and it posts nothing
+    /// new: with an empty shade it does nothing.
+    @SuppressLint("MissingPermission") // only what is already showing
+    fun updateNumber(count: Int, stillValid: () -> Boolean = { true }) = synchronized(lock) {
+        if (!stillValid()) return@synchronized
+        for (n in listed().filter(::isLatest)) {
+            val notification = n.notification
+            if (notification.number == count) continue
+            notification.number = count
+            notification.flags = notification.flags or Notification.FLAG_ONLY_ALERT_ONCE
+            runCatching { manager.notify(n.tag, n.id, notification) }
+        }
+    }
+
+    /// Matron's push notifications, as the system lists them. It posts and
+    /// cancels a moment after it is told to and lists the old state until
+    /// then: see [isLatest].
+    private fun listed(): List<StatusBarNotification> {
+        val system = context.getSystemService(NotificationManager::class.java) ?: return emptyList()
+        return runCatching { system.activeNotifications }.getOrNull().orEmpty()
+            .filter { it.id == NOTIFICATION_ID && it.tag != null }
+    }
+
+    /// Posts [notification] under an id of its own. Call it under [lock].
+    @SuppressLint("MissingPermission") // callers check areNotificationsEnabled
+    private fun post(tag: String, notification: Notification): Boolean {
+        val posting = Random.nextLong(1, Long.MAX_VALUE)
+        notification.extras.putLong(POSTING, posting)
+        return runCatching { manager.notify(tag, NOTIFICATION_ID, notification) }
+            .onSuccess { latest[tag] = posting }.isSuccess
+    }
+
+    private fun posting(n: StatusBarNotification): Long = n.notification.extras?.getLong(POSTING) ?: 0L
+
+    /// False for a notification already replaced or taken away that the
+    /// system still lists: posting it again would bring it back.
+    private fun isLatest(n: StatusBarNotification): Boolean = latest[n.tag].let { it == null || it == posting(n) }
 
     /// Sign-out: the previous account's notifications go.
-    fun cancelAll() {
-        val system = context.getSystemService(NotificationManager::class.java) ?: return
-        for (n in runCatching { system.activeNotifications }.getOrNull().orEmpty()) {
-            if (n.id == NOTIFICATION_ID) manager.cancel(n.tag, n.id)
-        }
+    fun cancelAll() = synchronized(lock) {
+        for (n in listed()) cancel(n.tag)
     }
 
     /// An answer the journal did not confirm must not vanish with the
@@ -218,7 +271,7 @@ class PushNotifier(private val context: Context) {
             .setContentIntent(openIntent(display))
             // So a read of the chat on another device takes it away too.
             .addExtras(Bundle().apply { putString(PushNotificationActions.Key.CONVO_ID, display.convoID) })
-        runCatching { manager.notify(tag, NOTIFICATION_ID, builder.build()) }
+        synchronized(lock) { post(tag, builder.build()) }
     }
 
     private fun openIntent(display: PushDisplay): PendingIntent {
@@ -266,5 +319,17 @@ class PushNotifier(private val context: Context) {
 
     companion object {
         const val NOTIFICATION_ID = 0x6d61 // one id; notifications are told apart by tag
+
+        /// Held while a notification is posted, changed or taken away, so
+        /// nothing of a signed-out account posts after the shade is cleared
+        /// and a changed number never brings back one just taken away.
+        /// Shared by every instance: a tapped button uses its own.
+        private val lock = Any()
+
+        /// The posting last made under each tag by this process, or [GONE]
+        /// once taken away. Guarded by [lock].
+        private val latest = mutableMapOf<String, Long>()
+        private const val GONE = -1L
+        private const val POSTING = "chat.matron.push.posting"
     }
 }

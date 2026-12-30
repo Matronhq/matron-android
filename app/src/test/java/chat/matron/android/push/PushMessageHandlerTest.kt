@@ -1,14 +1,20 @@
 package chat.matron.android.push
 
 import android.app.Application
+import android.app.Notification
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import androidx.core.app.NotificationCompat
 import androidx.test.core.app.ApplicationProvider
 import java.security.MessageDigest
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.awaitCancellation
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -90,6 +96,110 @@ class PushMessageHandlerTest {
         handler.handle(mapOf("type" to "alert", "convo_id" to "c1", "kind" to "done", "title" to "Inbox", "body" to "done"))
         assertEquals(PushMessageHandler.Outcome.CLEARED, handler.handle(mapOf("type" to "read", "convo_id" to "c-9", "badge" to "0")))
         assertEquals(listOf("convo:c1"), posted().map { it.tag })
+    }
+
+    private fun badgeHandler(
+        generation: () -> Long = { 0L },
+        askLimit: Duration = 5.seconds,
+        itemNeedsUser: suspend (String) -> Boolean?,
+    ) = PushMessageHandler(
+        PushNotifier(context), privateKey = { null }, signedIn = { signedIn },
+        generation = generation, itemNeedsUser = itemNeedsUser, askLimit = askLimit,
+    )
+
+    private fun PushMessageHandler.item(id: String, badge: Int) =
+        handle(mapOf("type" to "alert", "convo_id" to "c-$id", "kind" to "attention", "item_id" to id, "title" to id, "body" to "?", "badge" to "$badge"))
+
+    private fun PushMessageHandler.badge(count: Int) = handle(mapOf("type" to "badge", "badge" to "$count"))
+
+    @Test
+    fun aBadgeClearsAnsweredItemsAndRenumbersTheRest() {
+        val h = badgeHandler { it != "it_1" }
+        h.item("it_1", 1)
+        h.item("it_2", 2)
+        h.handle(mapOf("type" to "alert", "convo_id" to "c1", "kind" to "done", "title" to "Docs", "body" to "finished", "badge" to "2"))
+        assertEquals(PushMessageHandler.Outcome.UPDATED, h.badge(1))
+        val byTag = posted().associateBy { it.tag }
+        assertEquals(setOf("item:it_2", "convo:c1"), byTag.keys)
+        assertEquals(listOf(1, 1), byTag.values.map { it.notification.number })
+        // The new number makes no sound and changes nothing else.
+        val kept = byTag["item:it_2"]!!.notification
+        assertTrue(kept.flags and Notification.FLAG_ONLY_ALERT_ONCE != 0)
+        assertEquals("it_2", kept.extras.getCharSequence(NotificationCompat.EXTRA_TITLE).toString())
+        assertEquals(PushTap("c-it_2", "it_2", null), PushTap.from(shadowOf(kept.contentIntent).savedIntent))
+    }
+
+    @Test
+    fun aBadgeNeverPostsANotification() {
+        val h = badgeHandler { true }
+        for (count in listOf(5, 0)) {
+            assertEquals(PushMessageHandler.Outcome.UPDATED, h.badge(count))
+            assertEquals(emptyList<Any>(), posted())
+        }
+    }
+
+    @Test
+    fun aBadgeOfZeroKeepsAnItemTheJournalStillHasWaitingOrCannotBeAskedAbout() {
+        val h = badgeHandler { if (it == "it_1") true else null }
+        h.item("it_1", 1)
+        h.item("it_2", 2)
+        h.badge(0)
+        assertEquals(setOf("item:it_1", "item:it_2"), posted().map { it.tag }.toSet())
+    }
+
+    @Test
+    fun oneSlowAnswerDoesNotHoldUpTheOthers() {
+        val h = badgeHandler(askLimit = 200.milliseconds) { if (it == "it_1") awaitCancellation() else false }
+        h.item("it_1", 1)
+        h.item("it_2", 2)
+        h.badge(1)
+        val left = posted().single()
+        assertEquals("item:it_1", left.tag)
+        assertEquals(1, left.notification.number)
+    }
+
+    @Test
+    fun anItemAskedAgainMeanwhileKeepsItsNewNotification() {
+        lateinit var h: PushMessageHandler
+        h = badgeHandler { h.item("it_1", 2); false }
+        h.item("it_1", 1)
+        h.badge(1)
+        assertEquals("item:it_1", posted().single().tag)
+    }
+
+    @Test
+    fun aNewNumberMeanwhileDoesNotKeepASettledItem() {
+        val h = badgeHandler { PushNotifier(context).updateNumber(7); false }
+        h.item("it_1", 1)
+        h.badge(1)
+        assertEquals(emptyList<Any>(), posted())
+    }
+
+    @Test
+    fun aNumberDoesNotBringBackANotificationTheSystemStillLists() {
+        val notifier = PushNotifier(context)
+        badgeHandler { null }.item("it_1", 1)
+        val stale = posted().single().notification
+        notifier.cancel("item:it_1")
+        // The system has not caught up: it lists the cancelled one again.
+        system.notify("item:it_1", PushNotifier.NOTIFICATION_ID, stale)
+        notifier.updateNumber(7)
+        assertEquals(1, posted().single().notification.number)
+        assertEquals(emptyList<Any>(), notifier.shownItems())
+        // Taking it away still works.
+        notifier.cancelAll()
+        assertEquals(emptyList<Any>(), posted())
+    }
+
+    @Test
+    fun aBadgeForASignedOutAccountTouchesNothing() {
+        var generation = 0L
+        val h = badgeHandler(generation = { generation }) { generation += 1; false }
+        h.item("it_1", 4)
+        h.badge(1)
+        assertEquals(4, posted().single().notification.number)
+        signedIn = false
+        assertEquals(PushMessageHandler.Outcome.IGNORED, h.badge(1))
     }
 
     @Test

@@ -24,6 +24,16 @@ class PushMessageTest {
     }
 
     @Test
+    fun parsesABadgeWithNoConversation() {
+        assertEquals(PushMessage.Badge(3), PushMessage.parse(mapOf("type" to "badge", "badge" to "3")))
+        assertEquals(PushMessage.Badge(0), PushMessage.parse(mapOf("type" to "badge", "badge" to "0")))
+        for (bad in listOf("", "-1", "many")) {
+            assertNull(PushMessage.parse(mapOf("type" to "badge", "badge" to bad)))
+        }
+        assertNull(PushMessage.parse(mapOf("type" to "badge")))
+    }
+
+    @Test
     fun ignoresWhatIsNotTheJournals() {
         assertNull(PushMessage.parse(emptyMap()))
         assertNull(PushMessage.parse(mapOf("type" to "alert")))
