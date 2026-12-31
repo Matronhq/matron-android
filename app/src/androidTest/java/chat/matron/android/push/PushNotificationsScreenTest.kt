@@ -49,8 +49,9 @@ import org.junit.runner.RunWith
  * No Firebase project, server or account is involved.
  */
 @RunWith(AndroidJUnit4::class)
-// The prompt first: the shade test grants the permission, after which the
-// system would not ask again.
+// The prompt first: the shade tests grant the permission, after which the
+// system would not ask again. So a test that grants it has a name that sorts
+// after `permissionPrompt`.
 @org.junit.FixMethodOrder(org.junit.runners.MethodSorters.NAME_ASCENDING)
 class PushNotificationsScreenTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -137,22 +138,26 @@ class PushNotificationsScreenTest {
         node(By.text("Deploy to box-a? ✅"))
         node(By.text("Migrations"))
         // Expand the question to show its buttons, if the shade has not.
-        // The system bundles the app's notifications; the chevron on the
-        // question's own row is the one level with its title.
-        if (!device.hasObject(By.text("Ask bob"))) {
+        // The system bundles the app's notifications, and may show the bundle
+        // closed: then the first tap opens it and the second the question.
+        // The chevron to tap is the one level with the question's title.
+        val buttons = By.text("Ask bob")
+        repeat(2) {
+            if (device.wait(Until.hasObject(buttons), 1_500L)) return@repeat
             val titleY = node(By.text("Deploy to box-a? ✅")).visibleCenter.y
             device.findObjects(By.res("android:id/expand_button"))
                 .minByOrNull { kotlin.math.abs(it.visibleCenter.y - titleY) }
                 ?.click()
+            device.waitForIdle()
         }
+        node(buttons)
         screenshot("shade-sealed")
-        node(By.text("Ask bob"))
     }
 
     /// A question answered on another device: the badge message takes its
     /// notification away, gives the one left the new number and posts nothing.
     @Test
-    fun badgeMessageClearsAnAnsweredItem() {
+    fun shadeBadgeMessageClearsAnAnsweredItem() {
         shell("pm grant ${context.packageName} ${Manifest.permission.POST_NOTIFICATIONS}")
         val notifier = PushNotifier(context)
         val handler = PushMessageHandler(
