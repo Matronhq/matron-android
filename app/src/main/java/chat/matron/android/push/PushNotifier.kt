@@ -196,6 +196,12 @@ class PushNotifier(private val context: Context) {
             if (notification.number == count) continue
             notification.number = count
             notification.flags = notification.flags or Notification.FLAG_ONLY_ALERT_ONCE
+            // One posted by an earlier version of the app has no swipe
+            // intent yet: it gets one now.
+            val posting = posting(n)
+            if (notification.deleteIntent == null && posting != 0L) {
+                notification.deleteIntent = swipedIntent(n.tag, posting)
+            }
             runCatching { manager.notify(n.tag, n.id, notification) }
         }
     }

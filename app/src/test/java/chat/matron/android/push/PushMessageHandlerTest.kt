@@ -220,6 +220,19 @@ class PushMessageHandlerTest {
     }
 
     @Test
+    fun aNotificationFromAnEarlierVersionHearsOfItsSwipeOnceItsNumberChanges() {
+        badgeHandler { null }.item("it_1", 1)
+        // As an earlier version posted it: with no swipe intent.
+        val old = posted().single().notification.apply { deleteIntent = null }
+        system.notify("item:it_1", PushNotifier.NOTIFICATION_ID, old)
+        PushNotifier(context).updateNumber(7)
+        val renumbered = posted().single().notification
+        assertEquals(7, renumbered.number)
+        swipe(renumbered)
+        assertEquals(emptyList<Any>(), posted())
+    }
+
+    @Test
     fun aSwipeOfAnEarlierNotificationLeavesTheNewQuestionOnTheSameItem() {
         val h = badgeHandler { null }
         h.item("it_1", 1)
