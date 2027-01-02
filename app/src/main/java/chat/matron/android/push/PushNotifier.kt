@@ -145,9 +145,8 @@ class PushNotifier(private val context: Context) {
                 )
             }
         }
-        val notification = builder.build()
         return synchronized(lock) {
-            stillValid() && post(display.tag, notification)
+            stillValid() && post(display.tag, builder)
         }
     }
 
@@ -197,6 +196,12 @@ class PushNotifier(private val context: Context) {
             if (notification.number == count) continue
             notification.number = count
             notification.flags = notification.flags or Notification.FLAG_ONLY_ALERT_ONCE
+            // One posted by an earlier version of the app has no swipe
+            // intent yet: it gets one now.
+            val posting = posting(n)
+            if (notification.deleteIntent == null && posting != 0L) {
+                notification.deleteIntent = swipedIntent(n.tag, posting)
+            }
             runCatching { manager.notify(n.tag, n.id, notification) }
         }
     }
@@ -210,10 +215,25 @@ class PushNotifier(private val context: Context) {
             .filter { it.id == NOTIFICATION_ID && it.tag != null }
     }
 
-    /// Posts [notification] under an id of its own. Call it under [lock].
+    /// The user swiped away the notification posted as [posting] under
+    /// [tag]. From then on a changed number skips it, even while the system
+    /// still lists it; and if a number changed in the moment of the swipe
+    /// and brought it back, it goes again. A newer notification under the
+    /// same tag stays.
+    fun swiped(tag: String, posting: Long) = synchronized(lock) {
+        val known = latest[tag]
+        // A new process has no record of its own: go by what is on the shade.
+        val stillThatOne = if (known != null) known == posting
+        else listed().none { it.tag == tag && posting(it) != posting }
+        if (stillThatOne) cancel(tag)
+    }
+
+    /// Posts what [builder] holds under an id of its own, with an intent
+    /// that tells [swiped] when the user swipes it away. Call it under [lock].
     @SuppressLint("MissingPermission") // callers check areNotificationsEnabled
-    private fun post(tag: String, notification: Notification): Boolean {
+    private fun post(tag: String, builder: NotificationCompat.Builder): Boolean {
         val posting = Random.nextLong(1, Long.MAX_VALUE)
+        val notification = builder.setDeleteIntent(swipedIntent(tag, posting)).build()
         notification.extras.putLong(POSTING, posting)
         return runCatching { manager.notify(tag, NOTIFICATION_ID, notification) }
             .onSuccess { latest[tag] = posting }.isSuccess
@@ -271,7 +291,7 @@ class PushNotifier(private val context: Context) {
             .setContentIntent(openIntent(display))
             // So a read of the chat on another device takes it away too.
             .addExtras(Bundle().apply { putString(PushNotificationActions.Key.CONVO_ID, display.convoID) })
-        synchronized(lock) { post(tag, builder.build()) }
+        synchronized(lock) { post(tag, builder) }
     }
 
     private fun openIntent(display: PushDisplay): PendingIntent {
@@ -288,6 +308,21 @@ class PushNotifier(private val context: Context) {
             }
         return PendingIntent.getActivity(
             context, requestCode(display.tag, 0), intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    /// Sent by the system when the user swipes the notification away (not
+    /// when the app takes it away, nor on a tap). One per posting, so a
+    /// swipe is never taken for the swipe of a later notification.
+    private fun swipedIntent(tag: String, posting: Long): PendingIntent {
+        val intent = Intent(context, PushSwipeReceiver::class.java)
+            .setAction(PushSwipeReceiver.ACTION_SWIPED)
+            .setData(intentUri(tag, SWIPE_SLOT).buildUpon().appendPath(posting.toString()).build())
+            .putExtra(PushNotificationActions.Key.TAG, tag)
+            .putExtra(PushSwipeReceiver.POSTING, posting)
+        return PendingIntent.getBroadcast(
+            context, requestCode(tag, SWIPE_SLOT) xor posting.hashCode(), intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
     }
@@ -330,6 +365,7 @@ class PushNotifier(private val context: Context) {
         /// once taken away. Guarded by [lock].
         private val latest = mutableMapOf<String, Long>()
         private const val GONE = -1L
+        private const val SWIPE_SLOT = -1
         private const val POSTING = "chat.matron.push.posting"
     }
 }

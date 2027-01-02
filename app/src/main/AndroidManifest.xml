@@ -117,6 +117,10 @@
             android:name=".push.PushActionReceiver"
             android:exported="false" />
 
+        <receiver
+            android:name=".push.PushSwipeReceiver"
+            android:exported="false" />
+
         <!-- Grants external viewers read access to downloaded attachments in
              cacheDir/matron-attachments (see AttachmentOpener.kt). -->
         <provider

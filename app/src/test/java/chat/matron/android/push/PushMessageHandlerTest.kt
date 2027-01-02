@@ -191,6 +191,60 @@ class PushMessageHandlerTest {
         assertEquals(emptyList<Any>(), posted())
     }
 
+    /// What the system sends when the user swipes [n] away.
+    private fun swipe(n: Notification) = PushSwipeReceiver().onReceive(context, shadowOf(n.deleteIntent).savedIntent)
+
+    @Test
+    fun aNumberDoesNotBringBackASwipedNotificationTheSystemStillLists() {
+        val notifier = PushNotifier(context)
+        badgeHandler { null }.item("it_1", 1)
+        val swiped = posted().single().notification
+        swipe(swiped)
+        // The system has not caught up: it still lists the swiped one.
+        system.notify("item:it_1", PushNotifier.NOTIFICATION_ID, swiped)
+        notifier.updateNumber(7)
+        assertEquals(1, posted().single().notification.number)
+        assertEquals(emptyList<Any>(), notifier.shownItems())
+    }
+
+    @Test
+    fun aSwipedNotificationANumberBroughtBackGoesAgain() {
+        badgeHandler { null }.item("it_1", 1)
+        val swiped = posted().single().notification
+        // The number changed in the moment of the swipe and posted it again,
+        // before the app heard of the swipe.
+        PushNotifier(context).updateNumber(7)
+        assertEquals(7, posted().single().notification.number)
+        swipe(swiped)
+        assertEquals(emptyList<Any>(), posted())
+    }
+
+    @Test
+    fun aNotificationFromAnEarlierVersionHearsOfItsSwipeOnceItsNumberChanges() {
+        badgeHandler { null }.item("it_1", 1)
+        // As an earlier version posted it: with no swipe intent.
+        val old = posted().single().notification.apply { deleteIntent = null }
+        system.notify("item:it_1", PushNotifier.NOTIFICATION_ID, old)
+        PushNotifier(context).updateNumber(7)
+        val renumbered = posted().single().notification
+        assertEquals(7, renumbered.number)
+        swipe(renumbered)
+        assertEquals(emptyList<Any>(), posted())
+    }
+
+    @Test
+    fun aSwipeOfAnEarlierNotificationLeavesTheNewQuestionOnTheSameItem() {
+        val h = badgeHandler { null }
+        h.item("it_1", 1)
+        val earlier = posted().single().notification
+        h.item("it_1", 2)
+        swipe(earlier)
+        assertEquals(2, posted().single().notification.number)
+        // And the new one still tells of its own swipe.
+        swipe(posted().single().notification)
+        assertEquals(emptyList<Any>(), posted())
+    }
+
     @Test
     fun aBadgeForASignedOutAccountTouchesNothing() {
         var generation = 0L
